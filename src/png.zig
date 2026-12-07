@@ -186,6 +186,7 @@ fn readInflated(reader: *std.Io.Reader, dest: []u8) error{InvalidData}!void {
 
 fn decodePass(
     reader: *std.Io.Reader,
+    checksum: *std.hash.Adler32,
     remaining: *usize,
     row_storage: []u8,
     prev: []u8,
@@ -215,7 +216,9 @@ fn decodePass(
     while (j < height) : (j += 1) {
         const need = 1 + rb;
         if (need > remaining.*) return error.TruncatedData;
-        try readInflated(reader, row_storage[0..need]);
+        const scanline = row_storage[0..need];
+        try readInflated(reader, scanline);
+        checksum.update(scanline);
         remaining.* -= need;
         const filter = row_storage[0];
         const row = row_storage[1..][0..rb];
@@ -446,9 +449,15 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     if (pixel_count > max_pixels) return error.InvalidData;
     if (pixel_count > max_pixel_count) return error.OutOfMemory;
 
+    // The inflater checks CMF but ignores the flag byte. A zlib header must
+    // be divisible by 31, and PNG does not allow a preset dictionary.
+    if (compressed.len < 2 or std.mem.readInt(u16, compressed[0..2], .big) % 31 != 0 or
+        compressed[1] & 0x20 != 0) return error.InvalidData;
+
     var input: std.Io.Reader = .fixed(compressed);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var decompress = std.compress.flate.Decompress.init(&input, .zlib, &window);
+    var checksum: std.hash.Adler32 = .{};
 
     const pixels = try allocator.alloc(Rgba8, pixel_count);
     errdefer allocator.free(pixels);
@@ -466,10 +475,10 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
             const pw = passSize(width, pass.x0, pass.dx);
             const ph = passSize(height, pass.y0, pass.dy);
             if (pw == 0 or ph == 0) continue;
-            try decodePass(&decompress.reader, &remaining, row_storage, prev, pw, ph, color_type, depth, pass, palette[0..palette_len], palette_len, trns, pixels, width);
+            try decodePass(&decompress.reader, &checksum, &remaining, row_storage, prev, pw, ph, color_type, depth, pass, palette[0..palette_len], palette_len, trns, pixels, width);
         }
     } else {
-        try decodePass(&decompress.reader, &remaining, row_storage, prev, width, height, color_type, depth, .{ .x0 = 0, .y0 = 0, .dx = 1, .dy = 1 }, palette[0..palette_len], palette_len, trns, pixels, width);
+        try decodePass(&decompress.reader, &checksum, &remaining, row_storage, prev, width, height, color_type, depth, .{ .x0 = 0, .y0 = 0, .dx = 1, .dy = 1 }, palette[0..palette_len], palette_len, trns, pixels, width);
     }
     if (remaining != 0) return error.InvalidData;
     // The compressed datastream is the IDAT contents and nothing more, so the
@@ -484,6 +493,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
         else => return error.InvalidData,
     }
     if (input.bufferedLen() != 0) return error.InvalidData;
+    if (checksum.adler != decompress.container_metadata.zlib.adler) return error.InvalidData;
 
     const has_alpha = color_type == .grey_alpha or color_type == .rgba or trns.len != 0;
     return .{ .width = width, .height = height, .pixels = pixels, .has_alpha = has_alpha };

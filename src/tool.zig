@@ -521,6 +521,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
             };
         }
         if (options.flip_y) try image.flipVertically(source.pixels, source.width, source.height);
+        const reference = try measurementSource(image_alloc, source.pixels, options.pixel_format, options.bc45);
 
         // Every sweep lambda is positive, so BC7 uses the linear metric for
         // every row, matching one run at that lambda, and BC1–BC5 ignore it.
@@ -573,7 +574,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                 };
             }
             const pixels = try decodeTopLevel(lambda_alloc, source, options.pixel_format, blocks, options.bc1);
-            const m = report.metrics(source.pixels, pixels);
+            const m = report.metrics(reference, pixels);
             const deflate_bytes = try report.deflateSize(lambda_alloc, blocks);
             const texels_count = paddedTexels(source);
             rates[file_index * lambdas + lambda_index] = if (texels_count == 0)
@@ -1021,6 +1022,21 @@ fn pathsNameOneFile(allocator: std.mem.Allocator, a: []const u8, b: []const u8) 
     return std.mem.eql(u8, left, right);
 }
 
+fn pathsMatchBeforeOpen(allocator: std.mem.Allocator, a: []const u8, b: []const u8) !bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (builtin.os.tag != .windows) {
+        // On POSIX, a component before ".." can be a symlink. Only the
+        // filesystem can resolve that pair, so defer to the handle checks.
+        for ([_][]const u8{ a, b }) |path| {
+            var components = std.mem.tokenizeScalar(u8, path, '/');
+            while (components.next()) |component| {
+                if (std.mem.eql(u8, component, "..")) return false;
+            }
+        }
+    }
+    return pathsNameOneFile(allocator, a, b);
+}
+
 /// Whether two opened files are one file. Matching non-zero inodes are
 /// enough. An inode of 0 cannot identify a file, so the resolved paths
 /// decide; that is what keeps a FAT or exFAT encode from truncating the
@@ -1451,18 +1467,18 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !ParsedArgs {
     // file the run reads, so an output over it is refused the same way;
     // the *input* may be its own mask, which just copies its green channel into
     // its alpha.
-    if (try pathsNameOneFile(arena, options.input, options.output)) return error.InputIsOutput;
+    if (try pathsMatchBeforeOpen(arena, options.input, options.output)) return error.InputIsOutput;
     if (options.alpha_from) |alpha| {
-        if (try pathsNameOneFile(arena, alpha, options.output)) return error.AlphaIsOutput;
+        if (try pathsMatchBeforeOpen(arena, alpha, options.output)) return error.AlphaIsOutput;
         if (options.unpack) |unpack| {
-            if (try pathsNameOneFile(arena, alpha, unpack)) return error.AlphaIsUnpack;
+            if (try pathsMatchBeforeOpen(arena, alpha, unpack)) return error.AlphaIsUnpack;
         }
     }
     if (options.unpack) |unpack| {
         // The unpacked PNG must not overwrite the source or the container it
         // was decoded from.
-        if (try pathsNameOneFile(arena, unpack, options.input)) return error.InputIsOutput;
-        if (try pathsNameOneFile(arena, unpack, options.output)) return error.UnpackIsOutput;
+        if (try pathsMatchBeforeOpen(arena, unpack, options.input)) return error.InputIsOutput;
+        if (try pathsMatchBeforeOpen(arena, unpack, options.output)) return error.UnpackIsOutput;
     }
     return .{ .options = options };
 }
@@ -1685,11 +1701,34 @@ fn paddedTexels(level: image.Image) usize {
     return ((level.width + 3) / 4) * ((level.height + 3) / 4) * 16;
 }
 
+/// Place the selected source channels in the R and G slots used by the
+/// BC4 and BC5 decoders and by the report's channel labels.
+fn measurementSource(
+    allocator: std.mem.Allocator,
+    pixels: []const image.Rgba8,
+    format: dds.Format,
+    bc45: Bc45Options,
+) ![]const image.Rgba8 {
+    const channels: [2]usize = switch (format) {
+        .bc4 => .{ bc45.bc4_channel, 1 },
+        .bc5 => .{ bc45.bc5_chan0, bc45.bc5_chan1 },
+        else => return pixels,
+    };
+    if (channels[0] == 0 and channels[1] == 1) return pixels;
+
+    const reference = try allocator.alloc(image.Rgba8, pixels.len);
+    for (pixels, reference) |pixel, *out| {
+        out.* = .{ pixel[channels[0]], pixel[channels[1]], pixel[2], pixel[3] };
+    }
+    return reference;
+}
+
 fn measureLevel0(
     level: image.Image,
     blocks: []const u8,
     format: dds.Format,
     bc1: Bc1Options,
+    bc45: Bc45Options,
 ) !Level0Measurement {
     // The decoded picture and the deflate buffer exist only to be reduced to
     // two numbers. Keeping them on the process arena retains another copy of
@@ -1698,8 +1737,9 @@ fn measureLevel0(
     defer scratch.deinit();
     const temp = scratch.allocator();
     const pixels = try decodeTopLevel(temp, level, format, blocks, bc1);
+    const reference = try measurementSource(temp, level.pixels, format, bc45);
     return .{
-        .metrics = report.metrics(level.pixels, pixels),
+        .metrics = report.metrics(reference, pixels),
         .deflate_bytes = try report.deflateSize(temp, blocks),
     };
 }
@@ -2142,7 +2182,7 @@ pub fn run(init: std.process.Init) !void {
     // row, so neither pays for a second decode or a second deflate.
     var level0: ?Level0Measurement = null;
     if (options.report != null or options.csv != null) {
-        level0 = try measureLevel0(levels[0], block_list[0], container_format, options.bc1);
+        level0 = try measureLevel0(levels[0], block_list[0], container_format, options.bc1, options.bc45);
     }
 
     if (options.csv) |csv_path| {
