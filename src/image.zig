@@ -37,6 +37,8 @@ pub const Image = struct {
     }
 
     pub fn at(self: Image, x: usize, y: usize) Rgba8 {
+        std.debug.assert(x < self.width);
+        std.debug.assert(y < self.height);
         return self.pixels[y * self.width + x];
     }
 };

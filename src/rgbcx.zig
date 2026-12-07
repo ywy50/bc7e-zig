@@ -145,7 +145,7 @@ pub fn encodeBc4Hq(
     mode_flags: u32,
     force_selectors: ?*const [16]u8,
 ) Bc4Result {
-    std.debug.assert(mode_flags != 0);
+    std.debug.assert(mode_flags & BC4_USE_ALL_MODES != 0);
     // A BC4 selector is a 3-bit field. Upstream indexes its value table with
     // the forced selector; a larger value is out of range.
     if (force_selectors) |forced| {
@@ -234,7 +234,8 @@ pub fn encodeBc4Hq(
 
 /// BC5 with the HQ BC4 encoder on two channels.
 pub fn encodeBc5Hq(pixels: *const [16][4]u8, chan0: usize, chan1: usize, search_rad: u32, mode_flags: u32) [16]u8 {
-    std.debug.assert(chan0 < 4 and chan1 < 4 and mode_flags != 0);
+    std.debug.assert(chan0 < 4);
+    std.debug.assert(chan1 < 4);
     var red: [16]u8 = undefined;
     var green: [16]u8 = undefined;
     for (pixels, 0..) |pixel, i| {

@@ -808,6 +808,8 @@ fn checkContainer(
             if (header.width != levels[0].width or header.height != levels[0].height) return error.LengthMismatch;
             if (header.level_count != levels.len) return error.BadMipCount;
             const align_to = @max(@as(usize, 4), dds.blockBytes(format));
+            // Index order is the reverse of payload order. Walk back from EOF.
+            var level_end = bytes.len;
             for (levels, 0..) |level, index| {
                 const entry = ktx2.header_size + index * ktx2.level_index_size;
                 if (entry > bytes.len or ktx2.level_index_size > bytes.len - entry) return error.Truncated;
@@ -817,8 +819,11 @@ fn checkContainer(
                 if (length != level.blocks.len or stored != length) return error.LengthMismatch;
                 if (offset < header.base_data or offset % align_to != 0) return error.BadHeader;
                 if (offset > bytes.len or length > bytes.len - offset) return error.Truncated;
+                if (offset + length != level_end) return error.LengthMismatch;
                 if (!std.mem.eql(u8, bytes[offset..][0..length], level.blocks)) return error.LengthMismatch;
+                level_end = offset;
             }
+            if (level_end - header.base_data >= align_to) return error.LengthMismatch;
         },
     }
 }
@@ -3419,6 +3424,28 @@ test "PNG to BC7 to KTX2" {
     const data_start: usize = @intCast(offset);
     try testing.expectEqualSlices(u8, blocks, bytes[data_start..][0..blocks.len]);
     try expectBc7Blocks(allocator, img, &params, blocks);
+}
+
+test "KTX2 output verification rejects overlapping levels and trailing data" {
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{
+        .{ .width = 4, .height = 4, .blocks = &block },
+        .{ .width = 2, .height = 2, .blocks = &block },
+    };
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    try ktx2.write(&out.writer, .bc7, 4, 4, false, &levels);
+    try checkContainer(out.written(), .ktx2, .bc7, false, &levels);
+
+    const first_offset = out.written()[ktx2.header_size..][0..8];
+    const second_offset = out.written()[ktx2.header_size + ktx2.level_index_size ..][0..8];
+    const original = second_offset.*;
+    second_offset.* = first_offset.*;
+    try testing.expectError(error.LengthMismatch, checkContainer(out.written(), .ktx2, .bc7, false, &levels));
+    second_offset.* = original;
+
+    try out.writer.writeByte(0);
+    try testing.expectError(error.LengthMismatch, checkContainer(out.written(), .ktx2, .bc7, false, &levels));
 }
 
 test "BC4 and BC5 levels write the matching container formats" {
