@@ -116,6 +116,9 @@ jobs:
       # The changelog's shape is checked before its section becomes the notes:
       # the first section is Unreleased, the version matches build.zig.zon and
       # a patch release adds nothing new.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
       - name: Check the changelog against the version
         run: zig build changelog-check
 
