@@ -1,0 +1,11 @@
+# Optional checks the scripts already pass. CI runs ShellCheck 0.11.0 with
+# `-S style`, so an info or style hit from this list fails that job.
+#
+# check-unassigned-uppercase is a warning. useless-use-of-cat is SC2002,
+# which 0.11 turned off by default. The other three are info.
+enable=avoid-negated-conditions,avoid-nullary-conditions,check-unassigned-uppercase,deprecate-which,useless-use-of-cat
+
+# Open the files named by source= directives and check them in the caller's
+# context. Those paths are relative to the repository root, which is where
+# CI and tools/shellcheck.sh run. A path that does not exist fails the run.
+external-sources=true

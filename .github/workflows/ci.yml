@@ -1,0 +1,276 @@
+name: CI
+
+# Every push to main and every pull request runs the formatter check, the
+# shellcheck style pass, the tests and a ReleaseSafe build. A second job
+# runs the byte-exactness checks that need the vendored reference, so an
+# encoder change that alters bytes fails here rather than in a later
+# benchmark. CI runs exactly what a person runs.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # Actions are pinned by full commit SHA, the tag in the comment, so a
+      # moved tag or a compromised release cannot change what runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Check Zig formatting
+        run: zig build fmt
+      # Noble's package is ShellCheck 0.9.0. It drops optional checks added
+      # since, and `-S warning` hides the info checks `.shellcheckrc` turns
+      # on. 0.11.0 is the version those checks were written for.
+      - name: Check shell scripts
+        run: |
+          curl -fsSL -o /tmp/shellcheck.tar.gz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz
+          echo "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6  /tmp/shellcheck.tar.gz" \
+            | sha256sum -c -
+          tar -xzf /tmp/shellcheck.tar.gz -C /tmp
+          /tmp/shellcheck-v0.11.0/shellcheck -S style tools/*.sh
+      - name: Check the docs tree's structure
+        run: zig build docs-check
+      - name: Check the docs checker itself
+        run: tools/docs-check-test.sh
+      - name: Check the changelog against the version
+        run: zig build changelog-check
+      - name: Test
+        run: zig build test --summary all
+      # The suite under optimisation, where a safety-dependent test would show
+      # up as a failure rather than as a trap.
+      - name: Test the optimised build
+        run: zig build test -Doptimize=ReleaseFast --summary all
+      # The shipped binary is ReleaseSafe; run the suite in that mode too.
+      - name: Test the shipped optimisation mode
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+      # The golden digests again, with the suite built for each x86-64 feature
+      # level and run as ARM64 under qemu: the bytes must not depend on the
+      # instruction set, and a plain x86-64 build runs its v2 and v3 kernels.
+      - name: Check the bytes on every instruction set
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          tools/determinism-check.sh
+      - name: Build a release binary
+        run: zig build -Doptimize=ReleaseSafe
+      # The release workflow's packaging and verification scripts run here too:
+      # all five targets cross-compile, and the two Linux archives are used as
+      # a downloader would, so a change that breaks them fails CI instead of
+      # the first tag. The determinism step above installed qemu.
+      - name: Build and verify the release archives
+        env:
+          LC_ALL: C
+        run: |
+          sudo apt-get install -y --no-install-recommends zip
+          mkdir -p dist
+          touch dist/old.zip
+          tools/dist.sh all dist
+          test "$(wc -l <dist/checksums.txt)" -eq 5
+          cat dist/bc7enc-*.sha256 | diff - dist/checksums.txt
+          tools/dist.sh x86_64-linux dist
+          diff dist/bc7enc-x86_64-linux.tar.gz.sha256 dist/checksums.txt
+          tools/verify-archive.sh x86_64-linux dist
+          RUNNER=qemu-aarch64-static tools/verify-archive.sh aarch64-linux dist
+      - name: Check the CLI's error paths and outputs
+        run: tools/cli-checks.sh
+      - name: Build the quality harness
+        run: zig build psnr -Doptimize=ReleaseSafe
+      - name: Check the quality harness's paths
+        run: tools/psnr-checks.sh
+      # The published package's file list must build, test and work as a
+      # dependency. A target or a test rooted outside `.paths` fails here
+      # instead of for a user, which is the defect the ninth audit found.
+      - name: Build and test the package tree
+        run: tools/package-check.sh
+      - name: Consume the package as another project does
+        run: tools/consumer-check.sh
+      - name: Check the binary reports build.zig.zon's version
+        run: |
+          version=$(sed -n 's/^ *\.version = "\([^"]*\)",.*/\1/p' build.zig.zon)
+          test "$(zig-out/bin/bc7enc --version)" = "$version"
+
+  # The byte-exactness checks against the vendored upstream. They are not part
+  # of `zig build test` because they build and spawn the reference, so they run
+  # here: without them a change to an encoder's bytes could pass CI.
+  #
+  # The reference is built without bc7e.ispc, so this job needs no ISPC: it
+  # covers BC1-BC5 and the scalar BC7 encoder, the decoders and the PNG reader.
+  # The bc7e presets are checked by the full reference build in
+  # docs/cookbook/benchmarking.md's procedure, which needs ISPC.
+  # The suite on the platforms the release targets, executed rather than only
+  # cross-compiled: a runtime difference in the library or the tool would not
+  # show up in a build. The harnesses need the reference binary, so they stay on
+  # the Linux jobs; everything here is portable.
+  test-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Check Zig formatting
+        run: zig build fmt
+      - name: Check the docs tree's structure
+        run: zig build docs-check
+      - name: Test
+        shell: bash
+        run: zig build test --summary all
+      - name: Test the shipped optimisation mode
+        shell: bash
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+      - name: Build a release binary and run it
+        shell: bash
+        run: |
+          zig build -Doptimize=ReleaseSafe
+          bin=zig-out/bin/bc7enc
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          "$bin" --version
+          "$bin" --help >/dev/null
+
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Install the reference build's dependencies
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ imagemagick
+          # Noble's imagemagick is ImageMagick 6: convert and identify, no magick.
+          # The comparison scripts call magick.
+          if ! command -v magick >/dev/null 2>&1; then
+            # shellcheck disable=SC2016 # the wrapper file must contain these expansions
+            printf '%s\n' \
+              '#!/bin/sh' \
+              'if [ "${1-}" = identify ]; then' \
+              '  shift' \
+              '  exec identify "$@"' \
+              'fi' \
+              'exec convert "$@"' \
+              | sudo tee /usr/local/bin/magick >/dev/null
+            sudo chmod 755 /usr/local/bin/magick
+          fi
+          # compare-decode.sh runs Python through uv. The runner image has no uv.
+          curl -fsSL -o /tmp/uv.tar.gz \
+            https://github.com/astral-sh/uv/releases/download/0.9.16/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "3adbf5322471b53a61483b4a5d091e70c32231ebc63fd327fae7b844cbcd3e01  /tmp/uv.tar.gz" \
+            | sha256sum -c -
+          tar -xzf /tmp/uv.tar.gz -C /tmp
+          echo "/tmp/uv-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+      - name: Build the tool and the no-ISPC reference
+        run: |
+          tools/fetch-upstream.sh
+          zig build -Doptimize=ReleaseFast
+          tools/build-reference.sh zig-out/reference-nobc7e --no-bc7e
+      - name: Compare BC3, BC4 and BC5 with the reference
+        run: tools/compare-bc45.sh zig-out/reference-nobc7e/bc7enc
+      - name: Compare the scalar BC7 encoder with the reference
+        run: tools/compare-scalar.sh zig-out/reference-nobc7e/bc7enc
+      - name: Compare the BC1-BC5 decoders with rgbcx on random blocks
+        run: tools/compare-decode.sh
+      - name: Compare the PNG reader with ImageMagick
+        run: tools/compare-png.sh
+
+  # The bc7e presets need the ISPC compiler, which the default image does not
+  # carry, so this job pins one release by checksum. 1.32.0 is the version the
+  # committed fixtures were regenerated with; a different release could change
+  # the generated code and with it the bytes the port is compared against.
+  differential-bc7e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Install the reference build's dependencies
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ imagemagick
+          # Noble's imagemagick is ImageMagick 6: convert and identify, no magick.
+          # The comparison scripts call magick.
+          if ! command -v magick >/dev/null 2>&1; then
+            # shellcheck disable=SC2016 # the wrapper file must contain these expansions
+            printf '%s\n' \
+              '#!/bin/sh' \
+              'if [ "${1-}" = identify ]; then' \
+              '  shift' \
+              '  exec identify "$@"' \
+              'fi' \
+              'exec convert "$@"' \
+              | sudo tee /usr/local/bin/magick >/dev/null
+            sudo chmod 755 /usr/local/bin/magick
+          fi
+          # compare.sh and fuzz-compare.sh run Python through uv. The runner image has no uv.
+          curl -fsSL -o /tmp/uv.tar.gz \
+            https://github.com/astral-sh/uv/releases/download/0.9.16/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "3adbf5322471b53a61483b4a5d091e70c32231ebc63fd327fae7b844cbcd3e01  /tmp/uv.tar.gz" \
+            | sha256sum -c -
+          tar -xzf /tmp/uv.tar.gz -C /tmp
+          echo "/tmp/uv-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+      - name: Install the pinned ISPC
+        run: |
+          curl -fsSL -o /tmp/ispc.tar.gz \
+            https://github.com/ispc/ispc/releases/download/v1.32.0/ispc-v1.32.0-linux.tar.gz
+          echo "faf266bda2b702d68976ffd26bbd36c1ddba43424cc3c44f25b092cd1aa1f64a  /tmp/ispc.tar.gz" \
+            | sha256sum -c -
+          tar xzf /tmp/ispc.tar.gz -C /tmp
+          echo "/tmp/ispc-v1.32.0-linux/bin" >> "$GITHUB_PATH"
+      # The Khronos tool validates the KTX2 files and extracts their levels, the
+      # one container check that does not use this port's reader.
+      - name: Install the pinned KTX-Software
+        run: |
+          curl -fsSL -o /tmp/ktx.tar.bz2 \
+            https://github.com/KhronosGroup/KTX-Software/releases/download/v4.4.2/KTX-Software-4.4.2-Linux-x86_64.tar.bz2
+          echo "a8781bad05f9624edbf910b7f258cd0a4ba7d3e63b49ecc0a0ab440bf6a0a245  /tmp/ktx.tar.bz2" \
+            | sha256sum -c -
+          tar xjf /tmp/ktx.tar.bz2 -C /tmp
+          echo "LD_LIBRARY_PATH=/tmp/KTX-Software-4.4.2-Linux-x86_64/lib" >> "$GITHUB_ENV"
+      - name: Build the tool and the full reference
+        run: |
+          tools/fetch-upstream.sh
+          ispc --version
+          zig build -Doptimize=ReleaseFast
+          tools/build-reference.sh
+      - name: Compare every BC7 preset and metric with the reference
+        run: tools/compare.sh
+      - name: Compare the RDO pass with the reference on every format
+        run: tools/compare-rdo.sh
+      - name: Sweep random images and odd sizes against the reference
+        run: tools/fuzz-compare.sh 1
+      - name: Compare the DDS and KTX2 writers with the Khronos tool
+        run: KTX=/tmp/KTX-Software-4.4.2-Linux-x86_64/bin/ktx tools/compare-containers.sh
+      # The other direction: read a KTX2 libktx wrote, with a key/value block
+      # this tool never emits, and require the measurement to match the DDS.
+      - name: Read the containers another writer produced
+        run: KTX=/tmp/KTX-Software-4.4.2-Linux-x86_64/bin/ktx tools/compare-readers.sh

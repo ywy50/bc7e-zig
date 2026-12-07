@@ -1,0 +1,11 @@
+MIT License, except where a file says otherwise.
+
+New code in this repository (the tool, the PNG reader, the containers, the
+build and test harness) is MIT, copyright 2026 bc7e-zig contributors.
+
+Ported code keeps the licence of the upstream file it derives from:
+bc7e.ispc-derived files are Apache License 2.0 (Binomial LLC); the remaining
+ported files are MIT or public domain (Richard Geldreich, Jr.). Every ported
+source file states its upstream file and licence in its header, and NOTICE
+lists them. Licences: LICENSES/MIT.txt, LICENSES/Apache-2.0.txt,
+LICENSES/Unlicense.txt.

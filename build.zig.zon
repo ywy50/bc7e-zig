@@ -1,0 +1,17 @@
+.{
+    .name = .bc7enc,
+    .version = "0.1.0",
+    .fingerprint = 0x2649bd771716c449,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE",
+        "NOTICE",
+        "LICENSES",
+        "README.md",
+        "CHANGELOG.md",
+    },
+}
