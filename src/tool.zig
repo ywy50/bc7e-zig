@@ -458,7 +458,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
         // Naming the file matters: an empty listing is usually a wrong path or
         // a file with only blank lines, and the bare error name would not say
         // which one the sweep read.
-        printStderr(init.io, "bc7enc: --sweep {s}: no pictures in the listing\n", .{options.sweep.?});
+        printStderr(init.io, "bc7enc: --sweep {f}: no pictures in the listing\n", .{displayPath(options.sweep.?)});
         exit(.cannot_decode);
     }
 
@@ -516,7 +516,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                 mask_image = image.Image.init(mask.width, mask.height, mask.pixels);
             }
             _ = image.applyAlphaFrom(source, mask_image.?) catch |err| {
-                printStderr(init.io, "bc7enc: --alpha-from {s}: {s}\n", .{ mask_path, @errorName(err) });
+                printStderr(init.io, "bc7enc: --alpha-from {f}: {s}\n", .{ displayPath(mask_path), @errorName(err) });
                 exit(.failed);
             };
         }
@@ -569,7 +569,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                     settings,
                     .{ .allow_3color = options.bc1.allow_3color, .transparent_black = options.bc1.transparent_black, .approx = ertApprox(options.bc1.approx) },
                 ) catch |err| {
-                    printStderr(init.io, "bc7enc: --sweep {s}: {s}\n", .{ path, @errorName(err) });
+                    printStderr(init.io, "bc7enc: --sweep {f}: {s}\n", .{ displayPath(path), @errorName(err) });
                     exit(.failed);
                 };
             }
@@ -609,8 +609,8 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
             rewriteOutput(init.io, file, path, regular, writeSweepCsv, .{ paths, rates, psnrs }) catch |err| {
                 failWrite(init.io, path, err);
             };
-            const line = try std.fmt.allocPrint(arena, "wrote {s}: {d} picture(s), {d} lambda(s)\n", .{
-                path,
+            const line = try std.fmt.allocPrint(arena, "wrote {f}: {d} picture(s), {d} lambda(s)\n", .{
+                displayPath(path),
                 files,
                 sweep_lambdas.len,
             });
@@ -663,7 +663,7 @@ fn writeSweepCsv(writer: *std.Io.Writer, paths: []const []const u8, rates: []con
 fn writeCsvField(writer: *std.Io.Writer, name: []const u8, prefix: []const u8, suffix: []const u8) !void {
     if (std.mem.indexOfAny(u8, name, ",\"\r\n") == null) {
         try writer.writeAll(prefix);
-        try writer.writeAll(name);
+        try writeDisplayPath(name, writer);
         try writer.writeAll(suffix);
         return;
     }
@@ -671,11 +671,11 @@ fn writeCsvField(writer: *std.Io.Writer, name: []const u8, prefix: []const u8, s
     try writer.writeAll(prefix);
     var rest = name;
     while (std.mem.indexOfScalar(u8, rest, '"')) |at| {
-        try writer.writeAll(rest[0..at]);
+        try writeDisplayPath(rest[0..at], writer);
         try writer.writeAll("\"\"");
         rest = rest[at + 1 ..];
     }
-    try writer.writeAll(rest);
+    try writeDisplayPath(rest, writer);
     try writer.writeAll(suffix);
     try writer.writeByte('"');
 }
@@ -710,6 +710,21 @@ fn presetFromName(name: []const u8) ?u8 {
     return null;
 }
 
+fn displayPath(path: []const u8) std.fmt.Alt([]const u8, writeDisplayPath) {
+    return .{ .data = path };
+}
+
+fn writeDisplayPath(path: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    for (path, 0..) |byte, index| {
+        if (!std.ascii.isControl(byte)) continue;
+        try writer.writeAll(path[start..index]);
+        try writer.print("{f}", .{std.ascii.hexEscape(path[index..][0..1], .lower)});
+        start = index + 1;
+    }
+    try writer.writeAll(path[start..]);
+}
+
 fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     var buffer: [512]u8 = undefined;
     var file: std.Io.File.Writer = .initStreaming(.stderr(), io, &buffer);
@@ -729,7 +744,7 @@ fn failUsage(io: std.Io, comptime fmt: []const u8, args: anytype) noreturn {
 /// (`Exit.cannot_write`). A bare error name leaves the user guessing which
 /// file the tool could not write.
 fn failWrite(io: std.Io, path: []const u8, err: anyerror) noreturn {
-    printStderr(io, "bc7enc: cannot write {s}: {s}\n", .{ path, @errorName(err) });
+    printStderr(io, "bc7enc: cannot write {f}: {s}\n", .{ displayPath(path), @errorName(err) });
     exit(exitFor(err, .cannot_write));
 }
 
@@ -746,12 +761,12 @@ fn openOutputFile(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.Fil
 /// fails is named before the write error, because the tail is then still there.
 fn undoShortWrite(io: std.Io, file: std.Io.File, path: []const u8, length: u64) void {
     const regular = isRegularFile(io, file) catch |err| {
-        printStderr(io, "bc7enc: {s} may be short: cannot stat it to undo the write: {s}\n", .{ path, @errorName(err) });
+        printStderr(io, "bc7enc: {f} may be short: cannot stat it to undo the write: {s}\n", .{ displayPath(path), @errorName(err) });
         return;
     };
     if (!regular) return;
     file.setLength(io, length) catch |err| {
-        printStderr(io, "bc7enc: {s} may be short: cannot restore its length: {s}\n", .{ path, @errorName(err) });
+        printStderr(io, "bc7enc: {f} may be short: cannot restore its length: {s}\n", .{ displayPath(path), @errorName(err) });
     };
 }
 
@@ -812,12 +827,21 @@ fn publishRegularFile(
     dest: []const u8,
     bytes: []const u8,
     expected: FileIdentity,
+    dest_permissions: std.Io.File.Permissions,
     container: OutputFormat,
     format: dds.Format,
     srgb: bool,
     levels: []const dds.Level,
 ) !void {
-    var atomic = try dir.createFileAtomic(io, dest, .{ .replace = true });
+    const Permissions = std.Io.File.Permissions;
+    // The staged file is visible before the rename and keeps its mode after
+    // publication. Creating it with the default mode can expose an output
+    // whose existing POSIX permissions were more restrictive.
+    const permissions: Permissions = if (comptime @hasDecl(Permissions, "toMode"))
+        .fromMode(dest_permissions.toMode() & Permissions.default_file.toMode())
+    else
+        .default_file;
+    var atomic = try dir.createFileAtomic(io, dest, .{ .replace = true, .permissions = permissions });
     defer atomic.deinit(io);
     try atomic.file.writePositionalAll(io, bytes, 0);
     if (!atomic.file_exists) return error.LengthMismatch;
@@ -850,7 +874,7 @@ fn publishRegularFile(
 }
 
 fn failRead(io: std.Io, path: []const u8, err: anyerror) noreturn {
-    printStderr(io, "bc7enc: cannot read {s}: {s}\n", .{ path, @errorName(err) });
+    printStderr(io, "bc7enc: cannot read {f}: {s}\n", .{ displayPath(path), @errorName(err) });
     exit(exitFor(err, .cannot_read));
 }
 
@@ -885,14 +909,14 @@ fn warnAlphaInert(io: std.Io, options: *const Options) void {
 /// would leave a batch run without the file that failed, so the path is named
 /// here the way `failRead` names it.
 fn failDecode(io: std.Io, path: []const u8, err: anyerror) noreturn {
-    printStderr(io, "bc7enc: cannot decode {s}: {s}\n", .{ path, @errorName(err) });
+    printStderr(io, "bc7enc: cannot decode {f}: {s}\n", .{ displayPath(path), @errorName(err) });
     exit(exitFor(err, .cannot_decode));
 }
 
 fn lockOutput(io: std.Io, file: std.Io.File, path: []const u8) !bool {
     file.lock(io, .exclusive) catch |err| switch (err) {
         error.FileLocksUnsupported => {
-            printStderr(io, "bc7enc: warning: cannot lock {s}: FileLocksUnsupported; concurrent runs sharing it may lose data\n", .{path});
+            printStderr(io, "bc7enc: warning: cannot lock {f}: FileLocksUnsupported; concurrent runs sharing it may lose data\n", .{displayPath(path)});
             return false;
         },
         else => return err,
@@ -1135,7 +1159,7 @@ fn refuseRoleCollision(allocator: std.mem.Allocator, io: std.Io, writer: []const
             failWrite(io, writer_path, err);
         };
         if (same) {
-            failUsage(io, "bc7enc: {s}Is{s}: {s} and {s} are the same file\n", .{ writer, role.label, writer_path, role.path });
+            failUsage(io, "bc7enc: {s}Is{s}: {f} and {f} are the same file\n", .{ writer, role.label, displayPath(writer_path), displayPath(role.path) });
         }
     }
 }
@@ -1148,7 +1172,7 @@ fn refuseIfSame(allocator: std.mem.Allocator, io: std.Io, name: []const u8, a_id
 }
 
 fn refuseAlias(io: std.Io, name: []const u8, a: []const u8, b: []const u8) noreturn {
-    failUsage(io, "bc7enc: {s}: {s} and {s} are the same file\n", .{ name, a, b });
+    failUsage(io, "bc7enc: {s}: {f} and {f} are the same file\n", .{ name, displayPath(a), displayPath(b) });
 }
 
 /// What the command line asked for: a run, or one of the two flags that stop
@@ -1861,11 +1885,11 @@ pub fn run(init: std.process.Init) !void {
     // would rotate the mask against the picture.
     if (alpha_decoded) |mask| {
         const covered = image.applyAlphaFrom(source_image, image.Image.init(mask.width, mask.height, mask.pixels)) catch |err| {
-            printStderr(init.io, "bc7enc: --alpha-from {s}: {s}\n", .{ options.alpha_from.?, @errorName(err) });
+            printStderr(init.io, "bc7enc: --alpha-from {f}: {s}\n", .{ displayPath(options.alpha_from.?), @errorName(err) });
             exit(.failed);
         };
-        const line = try std.fmt.allocPrint(arena, "alpha: {s} {d}x{d}, covered {d}x{d}\n", .{
-            options.alpha_from.?,
+        const line = try std.fmt.allocPrint(arena, "alpha: {f} {d}x{d}, covered {d}x{d}\n", .{
+            displayPath(options.alpha_from.?),
             mask.width,
             mask.height,
             covered.width,
@@ -2102,7 +2126,8 @@ pub fn run(init: std.process.Init) !void {
     // the header parser, so a rejected write leaves the previous file. A
     // symlink is written through the handle that was opened, which is its
     // target; renaming the link path would replace the link instead.
-    const out_regular = isRegularFile(init.io, out_file) catch |err| failWrite(init.io, options.output, err);
+    const out_stat = out_file.stat(init.io) catch |err| failWrite(init.io, options.output, err);
+    const out_regular = out_stat.kind == .file;
     const out_link = if (!out_regular) false else blk: {
         const listed = workDir(init.io).statFile(init.io, options.output, .{ .follow_symlinks = false }) catch |err| {
             failWrite(init.io, options.output, err);
@@ -2126,7 +2151,7 @@ pub fn run(init: std.process.Init) !void {
         const identity = out_identity;
         out_file.close(init.io);
         out_open = false;
-        publishRegularFile(init.io, arena, workDir(init.io), options.output, staged_out.written(), identity, output_format, container_format, options.srgb, dds_levels) catch |err| {
+        publishRegularFile(init.io, arena, workDir(init.io), options.output, staged_out.written(), identity, out_stat.permissions, output_format, container_format, options.srgb, dds_levels) catch |err| {
             failWrite(init.io, options.output, err);
         };
     } else {
@@ -2169,8 +2194,8 @@ pub fn run(init: std.process.Init) !void {
         rewriteOutput(init.io, file, unpack, regular, std.Io.Writer.writeAll, .{png_out.written()}) catch |err| {
             failWrite(init.io, unpack, err);
         };
-        const unpack_line = try std.fmt.allocPrint(arena, "wrote {s}: {d}x{d} RGBA, level {d}\n", .{
-            unpack,
+        const unpack_line = try std.fmt.allocPrint(arena, "wrote {f}: {d}x{d} RGBA, level {d}\n", .{
+            displayPath(unpack),
             level.width,
             level.height,
             options.unpack_level,
@@ -2258,8 +2283,8 @@ pub fn run(init: std.process.Init) !void {
             }) catch |err| {
                 failWrite(init.io, report_path, err);
             };
-            const report_line = try std.fmt.allocPrint(arena, "wrote {s}: {d}x{d} report\n", .{
-                report_path,
+            const report_line = try std.fmt.allocPrint(arena, "wrote {f}: {d}x{d} report\n", .{
+                displayPath(report_path),
                 level.width,
                 level.height,
             });
@@ -2267,8 +2292,8 @@ pub fn run(init: std.process.Init) !void {
         }
     }
 
-    const line = try std.fmt.allocPrint(arena, "wrote {s}: {d}x{d}, {d} level(s), {d} ms\n", .{
-        options.output,
+    const line = try std.fmt.allocPrint(arena, "wrote {f}: {d}x{d}, {d} level(s), {d} ms\n", .{
+        displayPath(options.output),
         decoded.width,
         decoded.height,
         levels.len,
@@ -2278,6 +2303,10 @@ pub fn run(init: std.process.Init) !void {
 }
 
 const testing = std.testing;
+
+test "diagnostic paths escape controls and preserve UTF-8" {
+    try testing.expectFmt("caf\xc3\xa9\\x0a\\x0d\\x1b[0m.png", "{f}", .{displayPath("caf\xc3\xa9\n\r\x1b[0m.png")});
+}
 
 /// The options a parse produced, for tests that expect a run rather than the
 /// help or version flag.
@@ -2443,9 +2472,9 @@ test "a sweep header quotes a basename that would split a column" {
 
     var quote_buf: [2048]u8 = undefined;
     var quote_writer: std.Io.Writer = .fixed(&quote_buf);
-    const quoted = [_][]const u8{"a\"b.png"};
+    const quoted = [_][]const u8{"a\"b\x1b.png"};
     try writeSweepCsv(&quote_writer, &quoted, &rates_one, &psnrs_one);
-    try testing.expect(std.mem.indexOf(u8, quote_writer.buffered(), "\"a\"\"b.png Rate\"") != null);
+    try testing.expect(std.mem.indexOf(u8, quote_writer.buffered(), "\"a\"\"b\\x1b.png Rate\"") != null);
 }
 
 test "the help and version flags are honoured in any position" {
@@ -3434,8 +3463,13 @@ test "a rejected container does not replace the previous file" {
     defer tmp.cleanup();
 
     const dest = "out.dds";
+    const Permissions = std.Io.File.Permissions;
+    const private_permissions: Permissions = if (comptime @hasDecl(Permissions, "fromMode"))
+        .fromMode(0o600)
+    else
+        .default_file;
     {
-        const file = try tmp.dir.createFile(io, dest, .{});
+        const file = try tmp.dir.createFile(io, dest, .{ .permissions = private_permissions });
         defer file.close(io);
         try file.writePositionalAll(io, "KEEP", 0);
     }
@@ -3445,7 +3479,7 @@ test "a rejected container does not replace the previous file" {
 
     var block: [16]u8 = @splat(0xAB);
     const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
-    try testing.expectError(error.Truncated, publishRegularFile(io, testing.allocator, tmp.dir, dest, "nope", identity, .dds, .bc7, false, &levels));
+    try testing.expectError(error.Truncated, publishRegularFile(io, testing.allocator, tmp.dir, dest, "nope", identity, private_permissions, .dds, .bc7, false, &levels));
 
     var staged = std.Io.Writer.Allocating.init(testing.allocator);
     defer staged.deinit();
@@ -3453,7 +3487,7 @@ test "a rejected container does not replace the previous file" {
     var flipped = try testing.allocator.dupe(u8, staged.written());
     defer testing.allocator.free(flipped);
     flipped[flipped.len - 1] ^= 0xFF;
-    try testing.expectError(error.LengthMismatch, publishRegularFile(io, testing.allocator, tmp.dir, dest, flipped, identity, .dds, .bc7, false, &levels));
+    try testing.expectError(error.LengthMismatch, publishRegularFile(io, testing.allocator, tmp.dir, dest, flipped, identity, private_permissions, .dds, .bc7, false, &levels));
 
     var kept: [4]u8 = undefined;
     {
@@ -3463,9 +3497,12 @@ test "a rejected container does not replace the previous file" {
     }
     try testing.expectEqualStrings("KEEP", &kept);
 
-    try publishRegularFile(io, testing.allocator, tmp.dir, dest, staged.written(), identity, .dds, .bc7, false, &levels);
+    try publishRegularFile(io, testing.allocator, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels);
     const replaced = try tmp.dir.openFile(io, dest, .{});
     defer replaced.close(io);
+    if (comptime @hasDecl(Permissions, "toMode")) {
+        try testing.expectEqual(@as(std.posix.mode_t, 0), (try replaced.stat(io)).permissions.toMode() & 0o077);
+    }
     const got = try testing.allocator.alloc(u8, staged.written().len);
     defer testing.allocator.free(got);
     try testing.expectEqual(got.len, try replaced.readPositionalAll(io, got, 0));
@@ -3484,7 +3521,7 @@ test "a rejected container does not replace the previous file" {
     var ktx_staged = std.Io.Writer.Allocating.init(testing.allocator);
     defer ktx_staged.deinit();
     try ktx2.write(&ktx_staged.writer, .bc7, 4, 4, false, &levels);
-    try publishRegularFile(io, testing.allocator, tmp.dir, ktx_dest, ktx_staged.written(), ktx_identity, .ktx2, .bc7, false, &levels);
+    try publishRegularFile(io, testing.allocator, tmp.dir, ktx_dest, ktx_staged.written(), ktx_identity, .default_file, .ktx2, .bc7, false, &levels);
     const ktx_file = try tmp.dir.openFile(io, ktx_dest, .{});
     defer ktx_file.close(io);
     const ktx_got = try testing.allocator.alloc(u8, ktx_staged.written().len);

@@ -442,8 +442,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     if (compressed.len == 0) return error.MissingChunk;
 
     const expected = expectedRawSize(width, height, color_type, depth, interlaced);
-    // The RGBA buffer is filled before a single inflated byte is read, so its
-    // size has to be one a deflate stream of this IDAT can actually produce.
+    // Reject an RGBA allocation larger than this IDAT could possibly fill.
     // Deflate expands by at most 1032:1. The densest row this reader turns
     // into RGBA is 1-bit grey, eight texels to a byte once the filter byte is
     // amortized, which is about 8256 texels per IDAT byte. 16384 is twice
@@ -466,9 +465,15 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     var decompress = std.compress.flate.Decompress.init(&input, .zlib, &window);
     var checksum: std.hash.Adler32 = .{};
 
-    const pixels = try allocator.alloc(Rgba8, pixel_count);
-    errdefer allocator.free(pixels);
-    @memset(pixels, .{ 0, 0, 0, 255 });
+    // Allocator.alloc and free can poison the full buffer in safety builds.
+    // Leave untouched pages alone if inflation fails partway. Each pass
+    // initializes its texels, and together the passes cover the whole image
+    // before pixels are returned.
+    const alignment: std.mem.Alignment = .of(Rgba8);
+    const pixel_bytes_len = pixel_count * @sizeOf(Rgba8);
+    const bytes_ptr = allocator.rawAlloc(pixel_bytes_len, alignment, @returnAddress()) orelse return error.OutOfMemory;
+    errdefer allocator.rawFree(bytes_ptr[0..pixel_bytes_len], alignment, @returnAddress());
+    const pixels = std.mem.bytesAsSlice(Rgba8, bytes_ptr[0..pixel_bytes_len]);
 
     // One scanline, not the inflated image. The row is discarded with
     // `scratch` before this returns, so a caller that keeps the pixels does
@@ -635,9 +640,8 @@ test "an unknown compression, a missing image and a bad filter are refused" {
         try std.testing.expectError(error.InvalidFilter, decode(allocator, out.written()));
     }
 
-    // 2^20 by 2^20 grey would be a 4 TiB RGBA buffer, allocated and filled
-    // before inflate. One IDAT byte cannot expand to that many texels, so
-    // the refusal is InvalidData and the buffer is never allocated.
+    // One IDAT byte cannot expand to 2^20 by 2^20 grey texels, so the 4 TiB
+    // RGBA buffer is never allocated.
     {
         var ihdr = oneTexelGreyHeader();
         std.mem.writeInt(u32, ihdr[0..4], 1 << 20, .big);
@@ -650,6 +654,21 @@ test "an unknown compression, a missing image and a bad filter are refused" {
         try writeChunk(&huge.writer, "IEND", "");
         try std.testing.expectError(error.InvalidData, decode(allocator, huge.written()));
     }
+}
+
+test "a short PNG stream leaves undecoded texels untouched" {
+    var png_bytes: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&png_bytes);
+    try out.writeAll("\x89PNG\r\n\x1a\n");
+    try writeChunk(&out, "IHDR", &oneTexelGreyHeader());
+    try writeChunk(&out, "IDAT", "\x78");
+    try writeChunk(&out, "IEND", "");
+
+    var pixel_bytes: [@sizeOf(Rgba8)]u8 = @splat(0x42);
+    var fixed = std.heap.FixedBufferAllocator.init(&pixel_bytes);
+    try std.testing.expectError(error.InvalidData, decode(fixed.allocator(), out.buffered()));
+    try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
+    try std.testing.expectEqualSlices(u8, &@as([@sizeOf(Rgba8)]u8, @splat(0x42)), &pixel_bytes);
 }
 
 test "a picture past 4 GiB of RGBA is refused before allocation" {

@@ -184,10 +184,7 @@ pub fn write(
     modes: ?[8]u32,
 ) !void {
     try writer.print("bc7enc report\n", .{});
-    // `input` is one field that runs to the end of its line. CR and LF are
-    // legal in a POSIX name; either byte would start another record, and a
-    // later key would no longer be one per line. U+FFFD stands in for that
-    // byte. Every other byte, including non-ASCII, is copied as given.
+    // Keep path controls from introducing records or acting on a terminal.
     try writer.writeAll("  input      ");
     try writeSingleLine(writer, name);
     try writer.writeByte('\n');
@@ -256,7 +253,7 @@ pub fn write(
 fn writeSingleLine(writer: *std.Io.Writer, text: []const u8) !void {
     var start: usize = 0;
     for (text, 0..) |byte, index| {
-        if (byte != '\n' and byte != '\r') continue;
+        if (!std.ascii.isControl(byte)) continue;
         try writer.writeAll(text[start..index]);
         try writer.writeAll("\u{FFFD}");
         start = index + 1;
@@ -483,12 +480,12 @@ test "a line break in the input path stays on the input line" {
     const m = metrics(&.{}, &.{});
     var out = std.Io.Writer.Allocating.init(testing.allocator);
     defer out.deinit();
-    const name = "caf\xc3\xa9\n  picture    9x9\r\xf0\x9f\x98\x80.png";
+    const name = "caf\xc3\xa9\n  picture    9x9\r\xf0\x9f\x98\x80\x1b.png";
     try write(&out.writer, name, 1, 1, 0, "bc7", carriedChannels(.bc7), 1, 1, 0, 0, m, null);
     const text = out.written();
     var lines = std.mem.splitScalar(u8, text, '\n');
     try testing.expectEqualStrings("bc7enc report", lines.next().?);
     const input_line = lines.next().?;
-    try testing.expectEqualStrings("  input      caf\xc3\xa9\u{FFFD}  picture    9x9\u{FFFD}\xf0\x9f\x98\x80.png", input_line);
+    try testing.expectEqualStrings("  input      caf\xc3\xa9\u{FFFD}  picture    9x9\u{FFFD}\xf0\x9f\x98\x80\u{FFFD}.png", input_line);
     try testing.expectEqualStrings("  picture    1x1", lines.next().?);
 }

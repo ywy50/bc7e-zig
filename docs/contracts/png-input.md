@@ -150,6 +150,10 @@ written, the run exits 5 naming the PNG and the container remains.
   is `OutOfMemory` before allocation. That is 4 GiB of RGBA8, a 32768x32768
   texture, and it holds even when the `IDAT` is long enough to pass the
   expansion check.
+- The decoder writes RGBA texels as it decodes each scanline. If the stream
+  stops early, the decoder releases the buffer without touching texels in
+  the missing scanlines. The test `a short PNG stream leaves undecoded
+  texels untouched` checks this on a short zlib stream.
 - The reader does not check ancillary payloads against their own specs, and
   does not reject a `PLTE` whose entries no index uses.
 - These rules are tested by the decodable fixtures, the malformed table (one

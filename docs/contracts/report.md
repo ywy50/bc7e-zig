@@ -100,7 +100,7 @@ part of the command-line contract ([`cli.md`](cli.md)):
 | Key | Fields after the key |
 |---|---|
 | `bc7enc report` | none; always the first line |
-| `input` | the input path, to the end of the line. A CR or LF in the path is written as U+FFFD, so the field stays on this line; every other byte is copied as given |
+| `input` | the input path, to the end of the line. ASCII control bytes are written as U+FFFD |
 | `picture` | `WIDTHxHEIGHT` |
 | `format` | the format name and a comma, the level count and `level(s),`, the worker count and `thread(s)` |
 | `payload` | the deflate size, `bytes`, then `(RATE bits per texel)` |
@@ -142,9 +142,8 @@ lambda, avg_rate, avg_psnr,one.png Rate, one.png PSNR,...
 0.010000,16.533333,18.950722,16.400000,20.057709,...
 ```
 
-A picture name with a comma, a quote, or a line break is quoted, and a quote
-inside the name is doubled, so that name stays one column. A name without
-those characters is written as above.
+A picture name with a comma, quote, or line break is quoted. Quotes inside
+the name are doubled, and ASCII control bytes are written as `\xNN` escapes.
 
 `avg_rate` and `avg_psnr` are the means across the listing; each picture then
 has its own rate and PSNR. The rate is the deflate bits per texel of the
