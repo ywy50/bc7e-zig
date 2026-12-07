@@ -28,8 +28,9 @@ precision to the decoder: the tool's decode is upstream's, which truncates,
 and a card rounds an approximation of its own — on a Radeon RX 7900 XTX a BC4
 value of 191.857 reads 193 where the tool reads 191. A wrong block is tens of
 levels away, not two.
-The GPU decode needs a headless OpenGL context (EGL); --no-gpu skips it, and
-the script says so rather than passing silently.
+The GPU decode needs a headless OpenGL context (EGL). The script reports a
+skip on --no-gpu or if the context is unavailable. Errors after setup fail
+the check.
 """
 
 from __future__ import annotations
@@ -107,22 +108,30 @@ def gl_text(value) -> str:
     return bytes(value).decode("utf-8", "replace")
 
 
+class _GpuUnavailable(Exception):
+    pass
+
+
 def gpu(gl_format: int, blocks: bytes, width: int, height: int):
     os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
-    from OpenGL import EGL, GL
+    try:
+        from OpenGL import EGL, GL
 
-    display = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
-    if not EGL.eglInitialize(display, ctypes.c_long(), ctypes.c_long()):
-        raise RuntimeError("EGL did not initialise")
-    EGL.eglBindAPI(EGL.EGL_OPENGL_API)
-    attributes = (ctypes.c_int * 5)(EGL.EGL_SURFACE_TYPE, EGL.EGL_PBUFFER_BIT, EGL.EGL_RENDERABLE_TYPE, EGL.EGL_OPENGL_BIT, EGL.EGL_NONE)
-    configs = (EGL.EGLConfig * 1)()
-    count = ctypes.c_long()
-    if not EGL.eglChooseConfig(display, attributes, configs, 1, count) or count.value < 1:
-        raise RuntimeError("EGL offers no OpenGL config")
-    context = EGL.eglCreateContext(display, configs[0], EGL.EGL_NO_CONTEXT, None)
-    if not EGL.eglMakeCurrent(display, EGL.EGL_NO_SURFACE, EGL.EGL_NO_SURFACE, context):
-        raise RuntimeError("EGL could not make a surfaceless context current")
+        display = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
+        if not EGL.eglInitialize(display, ctypes.c_long(), ctypes.c_long()):
+            raise RuntimeError("EGL did not initialise")
+        EGL.eglBindAPI(EGL.EGL_OPENGL_API)
+        attributes = (ctypes.c_int * 5)(EGL.EGL_SURFACE_TYPE, EGL.EGL_PBUFFER_BIT, EGL.EGL_RENDERABLE_TYPE, EGL.EGL_OPENGL_BIT, EGL.EGL_NONE)
+        configs = (EGL.EGLConfig * 1)()
+        count = ctypes.c_long()
+        if not EGL.eglChooseConfig(display, attributes, configs, 1, count) or count.value < 1:
+            raise RuntimeError("EGL offers no OpenGL config")
+        context = EGL.eglCreateContext(display, configs[0], EGL.EGL_NO_CONTEXT, None)
+        if not EGL.eglMakeCurrent(display, EGL.EGL_NO_SURFACE, EGL.EGL_NO_SURFACE, context):
+            raise RuntimeError("EGL could not make a surfaceless context current")
+    except Exception as error:
+        raise _GpuUnavailable(str(error)) from error
+
     renderer = gl_text(GL.glGetString(GL.GL_RENDERER))
 
     source = GL.glGenTextures(1)
@@ -222,8 +231,12 @@ def main() -> int:
     else:
         try:
             decoded, renderer = gpu(gl_format, blocks, width, height)
-        except Exception as error:  # no display, no driver, no format support
+        except _GpuUnavailable as error:
             line += f" gpu=unavailable ({error})"
+        except Exception as error:
+            failed = True
+            line += " gpu=failed"
+            print(f"decode-outside: GPU check failed ({error})", file=sys.stderr)
         else:
             difference = worst(decoded)
             limit = 0 if name == "bc7" else (2 if args.allow is None else args.allow)

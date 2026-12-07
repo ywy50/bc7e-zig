@@ -158,7 +158,7 @@ SIZE
     outside_pictures=$((outside_pictures + 1))
     line=$(uv run --quiet tools/decode-outside.py "$work/plain.dds" "$work/unpacked.png") || outside_bad=$((outside_bad + 1))
     case "$line" in *"gpu max="*) gpu_seen=${line#*\(} ;; esac
-    case "$line" in *unavailable* | *skipped*) gpu_missing=1 ;; esac
+    case "$line" in *unavailable* | *skipped* | *gpu=failed*) gpu_missing=1 ;; esac
     # Every level of a mip chain, not only the top one.
     level=0
     lw=$w
@@ -214,7 +214,7 @@ printf -- '- texture2ddecoder, Pillow reading the DDS itself, and the graphics c
 if [ -n "$gpu_seen" ] && [ -z "${gpu_missing:-}" ]; then
     printf -- '- Graphics card: %s\n' "${gpu_seen%)}"
 else
-    printf -- '- Graphics card: not checked on every picture; no headless OpenGL context.\n'
+    printf -- '- Graphics card: GPU checks did not complete for every picture.\n'
 fi
 printf -- '- Every level of each picture'"'"'s BC7 mip chain through texture2ddecoder and the graphics card: %d of %d levels differ; the card decoded %d of them.\n' "$mip_bad" "$mip_levels" "$((mip_levels - mip_no_gpu))"
 printf -- '- BC1, BC3, BC4 and BC5, largest difference over the pictures each decoder checked:\n'
