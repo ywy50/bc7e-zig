@@ -158,9 +158,9 @@ there cost 89% of an ultrafast run on 32 threads
 so a caller cannot forget it; the explicit call remains for symmetry with
 upstream and to keep the first block's latency out of a timed loop.
 
-`rgbcx.init(mode)` selects the process-wide BC1 approximation. Rebuilding
-the tables takes an exclusive lock. BC1 and the colour half of BC3 use a
-shared lock for each block, so concurrent encodes can proceed together and
+`rgbcx.init(mode)` selects the process-wide BC1 approximation under an
+exclusive lock. The common tables and each mode's match tables are built
+once. BC1 and the colour half of BC3 take one atomic snapshot per block, so
 each block uses one complete set of tables. Select the approximation before
 starting workers and keep it fixed for the batch when every block must use
 the same mode.
@@ -168,12 +168,14 @@ the same mode.
 BC1, BC3 and `encodeBc5Basic` initialise the tables with `.ideal` on first
 use when no explicit initialisation has happened. Lazy initialisation checks
 again under the exclusive lock and preserves any mode installed by an explicit
-`rgbcx.init(mode)` while it waited. An explicit call before the workers start
-selects the approximation for BC1 and BC3. Basic BC5 enters the same
-initialisation path, but its blocks are two BC4 encodes and do not depend on
-the approximation. BC4 and the other BC5 entry points can run without
-initialising the tables. Upstream requires explicit initialisation before
-encoding.
+`rgbcx.init(mode)` while it waited. Basic BC5 enters the same initialisation
+path, and its blocks are two BC4 encodes independent of the approximation.
+BC4 and the other BC5 entry points can run without initialising the tables.
+Upstream requires explicit initialisation before encoding.
+
+The mode-change regression tests in `src/rgbcx.zig` exercise encoding
+concurrently with initialisation. ThreadSanitizer detected a race on the
+endpoint match table before the fix and passed the regression test after it.
 
 
 ## Errors

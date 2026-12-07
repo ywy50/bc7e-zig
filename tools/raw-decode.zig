@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const bc7enc = @import("bc7enc");
+const raw_output = @import("raw-output.zig");
 
 pub fn main(init: std.process.Init) void {
     // An allocation failure must not fall out of main: Zig would print a
@@ -79,22 +80,11 @@ fn run(init: std.process.Init) !void {
         std.process.exit(1);
     };
     defer file.close(init.io);
-    // Empty a regular file only once the handle is open. A write that stops
-    // after some bytes are already on disk would otherwise leave a prefix the
-    // next reader treats as the finished decode. A pipe has no length.
-    const regular = fileIsRegular(init.io, file, args[5]);
-    if (regular) setLengthOrExit(init.io, file, args[5], 0);
-    var buffer: [4096]u8 = undefined;
-    var writer = file.writer(init.io, &buffer);
-    // A full disk fails here, after createFile has already succeeded. Leaving
-    // that to main prints Zig's error line and does not name the path.
-    writer.interface.writeAll(output) catch |err| {
-        if (regular) undoShortWrite(init.io, file, args[5]);
-        writeStderrFmt(init.io, "raw-decode: cannot write {s}: {s}\n", .{ args[5], @errorName(err) });
-        std.process.exit(1);
-    };
-    writer.interface.flush() catch |err| {
-        if (regular) undoShortWrite(init.io, file, args[5]);
+    var rollback_error: ?std.Io.File.SetLengthError = null;
+    raw_output.write(init.io, file, output, &rollback_error) catch |err| {
+        if (rollback_error) |cause| {
+            writeStderrFmt(init.io, "raw-decode: {s} may be short: cannot restore its length: {s}\n", .{ args[5], @errorName(cause) });
+        }
         writeStderrFmt(init.io, "raw-decode: cannot write {s}: {s}\n", .{ args[5], @errorName(err) });
         std.process.exit(1);
     };
@@ -130,31 +120,6 @@ fn readFile(init: std.process.Init, path: []const u8, arena: std.mem.Allocator, 
         std.process.exit(2);
     }
     return bytes;
-}
-
-/// Whether `file` is a regular file. A failed stat is fatal: skipping the
-/// truncation would leave a previous run's tail after the new bytes.
-fn fileIsRegular(io: std.Io, file: std.Io.File, path: []const u8) bool {
-    const stat = file.stat(io) catch |err| {
-        writeStderrFmt(io, "raw-decode: cannot write {s}: {s}\n", .{ path, @errorName(err) });
-        std.process.exit(1);
-    };
-    return stat.kind == .file;
-}
-
-fn setLengthOrExit(io: std.Io, file: std.Io.File, path: []const u8, length: u64) void {
-    file.setLength(io, length) catch |err| {
-        writeStderrFmt(io, "raw-decode: cannot write {s}: {s}\n", .{ path, @errorName(err) });
-        std.process.exit(1);
-    };
-}
-
-/// Drop a partial write. The file was emptied before the write, so zero is
-/// the only length that does not look like a finished decode.
-fn undoShortWrite(io: std.Io, file: std.Io.File, path: []const u8) void {
-    file.setLength(io, 0) catch |err| {
-        writeStderrFmt(io, "raw-decode: {s} may be short: cannot restore its length: {s}\n", .{ path, @errorName(err) });
-    };
 }
 
 /// A closed stderr must not replace the exit that follows. The message is the
