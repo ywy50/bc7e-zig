@@ -1794,14 +1794,13 @@ fn measureLevel0(
     format: dds.Format,
     bc1: Bc1Options,
     bc45: Bc45Options,
+    unpacked: ?[]const image.Rgba8,
 ) !Level0Measurement {
-    // The decoded picture and the deflate buffer exist only to be reduced to
-    // two numbers. Keeping them on the process arena retains another copy of
-    // the image after the report is written.
+    // Keep the measurement's temporary buffers off the process arena.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const temp = scratch.allocator();
-    const pixels = try decodeTopLevel(temp, level, format, blocks, bc1);
+    const pixels = unpacked orelse try decodeTopLevel(temp, level, format, blocks, bc1);
     const reference = try measurementSource(temp, level.pixels, format, bc45);
     return .{
         .metrics = report.metrics(reference, pixels),
@@ -1872,16 +1871,14 @@ pub fn run(init: std.process.Init) !void {
         .options => |chosen| chosen,
     };
 
-    // Select the BC1 approximation once, before any encoding: its tables are
-    // global state, and this is where upstream's encoder initialises them.
-    // The sweep just below encodes on worker threads, so those tables have to
-    // name this approximation first; a BC1 or BC3 row then matches one run.
-    // A sweep encodes through the same path, so the tables have to exist
-    // before it starts. Leaving this until after the sweep return made every
-    // BC1 and BC3 sweep build the ideal tables on the first block and ignore
-    // `--bc1-approx`, while its RDO scoring and PSNR still used the requested
-    // decode.
-    rgbcx.init(options.bc1.approx);
+    // Select the BC1 approximation before either the single-image run or the
+    // sweep starts workers. Basic BC5 also enters rgbcx's initialization path.
+    const needs_rgbcx_init = switch (options.pixel_format) {
+        .bc1, .bc1_rgba, .bc3 => true,
+        .bc5 => !options.bc45.hq,
+        .bc4, .bc7 => false,
+    };
+    if (needs_rgbcx_init) rgbcx.init(options.bc1.approx);
 
     if (options.sweep != null) return runSweep(init, arena, &options);
 
@@ -2224,9 +2221,11 @@ pub fn run(init: std.process.Init) !void {
     }
     const elapsed_ms: i64 = start.durationTo(end).toMilliseconds();
 
+    var unpacked_level0: ?[]const image.Rgba8 = null;
     if (options.unpack) |unpack| {
         const level = levels[options.unpack_level];
         const pixels = try decodeTopLevel(arena, level, container_format, block_list[options.unpack_level], options.bc1);
+        if (options.unpack_level == 0) unpacked_level0 = pixels;
         // Encode before truncating. A failure while compressing is the
         // allocator; emptying the previous unpack first would destroy it.
         var png_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -2250,11 +2249,11 @@ pub fn run(init: std.process.Init) !void {
         try statusLine(init.io, unpack_line, stdoutCarriesData(&options));
     }
 
-    // One measurement of level 0 serves both the report and the per-run CSV
-    // row, so neither pays for a second decode or a second deflate.
+    // Share the level 0 measurement between the report and CSV, using the
+    // unpacked pixels when the PNG also came from level 0.
     var level0: ?Level0Measurement = null;
     if (options.report != null or options.csv != null) {
-        level0 = try measureLevel0(levels[0], block_list[0], container_format, options.bc1, options.bc45);
+        level0 = try measureLevel0(levels[0], block_list[0], container_format, options.bc1, options.bc45, unpacked_level0);
     }
 
     if (options.csv) |csv_path| {
