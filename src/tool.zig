@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const bc7e = @import("bc7e.zig");
 const bc7enc = @import("bc7enc.zig");
+const texture = @import("compressed_texture.zig");
 const dds = @import("dds.zig");
 const variants = @import("decode.zig");
 const ert = @import("ert.zig");
@@ -223,7 +224,7 @@ const Options = struct {
     mips: bool = false,
     threads: usize = 0,
     format: ?OutputFormat = null,
-    pixel_format: dds.Format = .bc7,
+    pixel_format: texture.Format = .bc7,
     bc1: Bc1Options = .{},
     bc45: Bc45Options = .{},
     bc7_encoder: Bc7Encoder = .bc7e,
@@ -671,7 +672,7 @@ fn writeCsvField(writer: *std.Io.Writer, name: []const u8, prefix: []const u8, s
     try writer.writeByte('"');
 }
 
-fn ertFormat(format: dds.Format) ert.Format {
+fn ertFormat(format: texture.Format) ert.Format {
     return switch (format) {
         .bc1, .bc1_rgba => .bc1,
         .bc3 => .bc3,
@@ -773,9 +774,9 @@ fn undoShortWrite(io: std.Io, file: std.Io.File, path: []const u8, length: u64) 
 fn checkContainer(
     bytes: []const u8,
     container: OutputFormat,
-    format: dds.Format,
+    format: texture.Format,
     srgb: bool,
-    levels: []const dds.Level,
+    levels: []const texture.Level,
 ) !void {
     if (levels.len == 0) return error.NoLevels;
     switch (container) {
@@ -797,7 +798,7 @@ fn checkContainer(
             if (header.vk_format != ktx2.vkFormat(format, srgb)) return error.BadHeader;
             if (header.width != levels[0].width or header.height != levels[0].height) return error.LengthMismatch;
             if (header.level_count != levels.len) return error.BadMipCount;
-            const align_to = @max(@as(usize, 4), dds.blockBytes(format));
+            const align_to = @max(@as(usize, 4), texture.blockBytes(format));
             // Index order is the reverse of payload order. Walk back from EOF.
             var level_end = bytes.len;
             for (levels, 0..) |level, index| {
@@ -830,9 +831,9 @@ fn publishRegularFile(
     expected: FileIdentity,
     dest_permissions: std.Io.File.Permissions,
     container: OutputFormat,
-    format: dds.Format,
+    format: texture.Format,
     srgb: bool,
-    levels: []const dds.Level,
+    levels: []const texture.Level,
 ) !void {
     const Permissions = std.Io.File.Permissions;
     // The staged file is visible before the rename and keeps its mode after
@@ -1569,7 +1570,7 @@ const buildBlockTexels = image.blockTexels;
 /// Encode one image level in the requested block format, in block-major order.
 const BlockJob = struct {
     img: image.Image,
-    format: dds.Format,
+    format: texture.Format,
     bc1: Bc1Options,
     bc45: Bc45Options,
     blocks: []u8,
@@ -1679,7 +1680,7 @@ fn encodeBlocks(allocator: std.mem.Allocator, job: *const BlockJob, count: usize
 pub fn encodeLevel(
     allocator: std.mem.Allocator,
     img: image.Image,
-    format: dds.Format,
+    format: texture.Format,
     bc7: Bc7Options,
     threads: usize,
     bc1: Bc1Options,
@@ -1709,7 +1710,7 @@ pub fn encodeLevel(
     }
     const blocks_x = (std.math.add(usize, img.width, 3) catch return error.LengthMismatch) / 4;
     const blocks_y = (std.math.add(usize, img.height, 3) catch return error.LengthMismatch) / 4;
-    const block_bytes = dds.blockBytes(format);
+    const block_bytes = texture.blockBytes(format);
     const block_count = std.math.mul(usize, blocks_x, blocks_y) catch return error.LengthMismatch;
     const blocks = try allocator.alloc(u8, std.math.mul(usize, block_count, block_bytes) catch return error.LengthMismatch);
     errdefer allocator.free(blocks);
@@ -1769,7 +1770,7 @@ fn paddedTexels(level: image.Image) usize {
 fn measurementSource(
     allocator: std.mem.Allocator,
     pixels: []const image.Rgba8,
-    format: dds.Format,
+    format: texture.Format,
     bc45: Bc45Options,
 ) ![]const image.Rgba8 {
     const channels: [2]usize = switch (format) {
@@ -1789,7 +1790,7 @@ fn measurementSource(
 fn measureLevel0(
     level: image.Image,
     blocks: []const u8,
-    format: dds.Format,
+    format: texture.Format,
     bc1: Bc1Options,
     bc45: Bc45Options,
     unpacked: ?[]const image.Rgba8,
@@ -1811,13 +1812,13 @@ fn measureLevel0(
 fn decodeTopLevel(
     allocator: std.mem.Allocator,
     level: image.Image,
-    format: dds.Format,
+    format: texture.Format,
     blocks: []const u8,
     bc1: Bc1Options,
 ) ![]image.Rgba8 {
     const blocks_x = (level.width + 3) / 4;
     const blocks_y = (level.height + 3) / 4;
-    const block_bytes = dds.blockBytes(format);
+    const block_bytes = texture.blockBytes(format);
     if (blocks.len != blocks_x * blocks_y * block_bytes) return error.LengthMismatch;
 
     const pixels = try allocator.alloc(image.Rgba8, level.width * level.height);
@@ -1940,7 +1941,7 @@ pub fn run(init: std.process.Init) !void {
     // output and leaves no file, instead of encoding and then returning an
     // error with no path.
     const output_format = options.format orelse inferFormat(options.output);
-    const container_format: dds.Format = if (options.pixel_format == .bc1 and (options.bc1.allow_3color or options.bc1.transparent_black))
+    const container_format: texture.Format = if (options.pixel_format == .bc1 and (options.bc1.allow_3color or options.bc1.transparent_black))
         .bc1_rgba
     else
         options.pixel_format;
@@ -1991,7 +1992,7 @@ pub fn run(init: std.process.Init) !void {
     const start = std.Io.Clock.awake.now(init.io);
 
     const block_list = try arena.alloc([]u8, levels.len);
-    const dds_levels = try arena.alloc(dds.Level, levels.len);
+    const dds_levels = try arena.alloc(texture.Level, levels.len);
     for (levels, 0..) |level, index| {
         block_list[index] = try encodeLevel(arena, level, options.pixel_format, bc7_options, options.threads, options.bc1, options.bc45);
         dds_levels[index] = .{ .width = level.width, .height = level.height, .blocks = block_list[index] };
@@ -2067,7 +2068,7 @@ pub fn run(init: std.process.Init) !void {
         }
     }
 
-    try dds.validateChain(container_format, dds_levels);
+    try texture.validateChain(container_format, dds_levels);
     // Fail before the output file is created: a DDS header cannot describe a
     // level past 32 bits, and KTX2 has no such limit.
     if (output_format == .dds and !dds.linearSizeFits(container_format, decoded.width, decoded.height))
@@ -2572,7 +2573,7 @@ fn expectExampleOptions(options: Options, argv: []const []const u8) !void {
             try testing.expect(options.srgb);
         } else if (std.mem.eql(u8, arg, "--pixel-format")) {
             i += 1;
-            const want: dds.Format = if (std.mem.eql(u8, argv[i], "bc1"))
+            const want: texture.Format = if (std.mem.eql(u8, argv[i], "bc1"))
                 .bc1
             else if (std.mem.eql(u8, argv[i], "bc3"))
                 .bc3
@@ -2805,7 +2806,7 @@ test "the threaded BC1-BC5 encoder matches the single-threaded one" {
     const img = image.Image.init(decoded.width, decoded.height, decoded.pixels);
     const params = bc7e.Params.fast(.linear);
 
-    for ([_]dds.Format{ .bc1, .bc3, .bc4, .bc5 }) |format| {
+    for ([_]texture.Format{ .bc1, .bc3, .bc4, .bc5 }) |format| {
         const one = try encodeLevel(allocator, img, format, .{ .params = &params }, 1, .{}, .{});
         defer allocator.free(one);
         const many = try encodeLevel(allocator, img, format, .{ .params = &params }, 4, .{}, .{});
@@ -2823,8 +2824,8 @@ test "BC1-BC5 worker bands cover uneven block ranges byte for byte" {
         const img = image.Image.init(9, height, pixels[0 .. 9 * height]);
         const count = 3 * ((height + 3) / 4);
         const threads: usize = if (height == 9) 4 else 8;
-        for ([_]dds.Format{ .bc1, .bc1_rgba, .bc3, .bc4, .bc5 }) |format| {
-            const block_bytes = dds.blockBytes(format);
+        for ([_]texture.Format{ .bc1, .bc1_rgba, .bc3, .bc4, .bc5 }) |format| {
+            const block_bytes = texture.blockBytes(format);
             const len = count * block_bytes;
             var one: [9 * 16]u8 = @splat(0x5A);
             var many: [9 * 16]u8 = @splat(0xA5);
@@ -3252,7 +3253,7 @@ test "encoder options keep the documented edge and the value they name" {
     try testing.expectEqual(rgbcx.BC4_USE_MODE8_FLAG, edges.bc45.mode_flags);
     try testing.expect(edges.bc45.hq);
     try testing.expectEqual(@as(usize, 0), edges.bc45.bc4_channel);
-    try testing.expectEqual(dds.Format.bc1, edges.pixel_format);
+    try testing.expectEqual(texture.Format.bc1, edges.pixel_format);
     try testing.expectEqual(@as(u32, 4), edges.scalar_uber);
     try testing.expectEqual(@as(u32, 64), edges.scalar_max_partitions);
     try testing.expectEqualStrings("a.dds", edges.output);
@@ -3441,7 +3442,7 @@ test "BC4 and BC5 levels write the matching container formats" {
 
     var dds_out = std.Io.Writer.Allocating.init(allocator);
     defer dds_out.deinit();
-    const bc4_level = [_]dds.Level{.{ .width = 5, .height = 4, .blocks = bc4 }};
+    const bc4_level = [_]texture.Level{.{ .width = 5, .height = 4, .blocks = bc4 }};
     try dds.write(&dds_out.writer, .bc4, 5, 4, true, &bc4_level);
     try testing.expectEqual(@as(u32, 80), (try dds.parseHeader(dds_out.written())).dxgi_format);
     try testing.expectEqualSlices(u8, bc4, dds_out.written()[dds.data_offset..][0..bc4.len]);
@@ -3457,7 +3458,7 @@ test "BC4 and BC5 levels write the matching container formats" {
     try testing.expectEqual(@as(usize, 32), bc5.len);
     var ktx5 = std.Io.Writer.Allocating.init(allocator);
     defer ktx5.deinit();
-    const bc5_level = [_]dds.Level{.{ .width = 5, .height = 4, .blocks = bc5 }};
+    const bc5_level = [_]ktx2.Level{.{ .width = 5, .height = 4, .blocks = bc5 }};
     try ktx2.write(&ktx5.writer, .bc5, 5, 4, false, &bc5_level);
     try testing.expectEqual(@as(u32, 141), (try ktx2.parseHeader(ktx5.written())).vk_format);
     try expectLevel0Payload(ktx5.written(), bc5);
@@ -3687,10 +3688,10 @@ test "a rejected container does not replace the previous file" {
     // The payload fills a readback chunk on its own. The headers make both
     // containers need a second, partial read.
     const size = 256;
-    const blocks = try testing.allocator.alloc(u8, dds.levelSize(.bc7, size, size));
+    const blocks = try testing.allocator.alloc(u8, texture.levelSize(.bc7, size, size));
     defer testing.allocator.free(blocks);
     @memset(blocks, 0xAB);
-    const levels = [_]dds.Level{.{ .width = size, .height = size, .blocks = blocks }};
+    const levels = [_]texture.Level{.{ .width = size, .height = size, .blocks = blocks }};
     try testing.expectError(error.Truncated, publishRegularFile(io, tmp.dir, dest, "nope", identity, private_permissions, .dds, .bc7, false, &levels));
     try expectFileContents(tmp.dir, dest, "KEEP");
 
