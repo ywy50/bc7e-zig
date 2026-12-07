@@ -149,6 +149,10 @@ jobs:
           [ -f "$bin.exe" ] && bin="$bin.exe"
           "$bin" --version
           "$bin" --help >/dev/null
+          "$bin" src/bc7e/fixtures/mixed_128x64.png -o zig-out/smoke.dds \
+            --unpack zig-out/smoke.png --report zig-out/smoke.json --csv zig-out/smoke.csv
+          tail -c +149 zig-out/smoke.dds | cmp - src/bc7e/fixtures/mixed_128x64_p6_linear.bc7
+          test -s zig-out/smoke.png && test -s zig-out/smoke.json && test -s zig-out/smoke.csv
 
   differential:
     runs-on: ubuntu-24.04
