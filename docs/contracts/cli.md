@@ -47,6 +47,12 @@ case or more for each of 0, 2, 3, 4 and 5, and requires every hostile argument
 vector to end with a code from this table and no trap. A caller treats any
 other non-zero code as it treats 1.
 
+PNG inputs and alpha masks have a 1 GiB read limit. Sweep listings have a
+16 MiB limit. For regular files, the tool checks the size before allocating
+memory for the read. It also enforces the limit during the read. The test
+`bounded input reads reject oversized regular files before allocating` checks
+early refusal and acceptance of a file exactly at the limit.
+
 ## `--version`
 
 `bc7enc --version` prints the version and a newline, and nothing else:

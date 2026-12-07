@@ -19,6 +19,9 @@ const png = @import("png.zig");
 const report = @import("report.zig");
 const rgbcx = @import("rgbcx.zig");
 
+const max_png_input_bytes: usize = 1 << 30;
+const max_sweep_listing_bytes: usize = 1 << 24;
+
 pub const help_text =
     \\bc7enc: BC1-BC7 texture block encoder
     \\
@@ -448,9 +451,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
     const list_identity = openFileIdentity(init.io, list_file) catch |err| {
         failRead(init.io, options.sweep.?, err);
     };
-    var list_buffer: [4096]u8 = undefined;
-    var list_reader = list_file.reader(init.io, &list_buffer);
-    const list_bytes = list_reader.interface.allocRemaining(arena, .limited(1 << 24)) catch |err| {
+    const list_bytes = readBoundedInput(init.io, arena, list_file, max_sweep_listing_bytes) catch |err| {
         failRead(init.io, options.sweep.?, err);
     };
     const paths = try listingPaths(arena, list_bytes);
@@ -952,6 +953,16 @@ fn appendCsvRow(io: std.Io, file: std.Io.File, path: []const u8, row: []const u8
     };
 }
 
+fn readBoundedInput(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize) std.Io.Reader.LimitedAllocError![]u8 {
+    if (file.stat(io) catch null) |stat| {
+        if (stat.kind == .file and stat.size > max_bytes) return error.StreamTooLong;
+    }
+    // Streams may have no reported size, and regular files can grow after stat.
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    return reader.interface.allocRemaining(allocator, .limited(max_bytes));
+}
+
 /// Read and decode an already-open PNG. A read failure reports the path and
 /// exits; a decode failure is returned so the caller's error name says which
 /// part of the file was wrong. The caller owns the handle, so its identity
@@ -962,9 +973,7 @@ fn readOpenPng(init: std.process.Init, arena: std.mem.Allocator, path: []const u
     // allocated after the file.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
-    var buffer: [4096]u8 = undefined;
-    var reader = file.reader(init.io, &buffer);
-    const bytes = reader.interface.allocRemaining(scratch.allocator(), .limited(1 << 30)) catch |err| {
+    const bytes = readBoundedInput(init.io, scratch.allocator(), file, max_png_input_bytes) catch |err| {
         failRead(init.io, path, err);
     };
     return png.decode(arena, bytes);
@@ -3569,6 +3578,22 @@ test "an in-place overwrite holds the file lock while writing" {
     var contents: [16]u8 = undefined;
     const len = try observer.readPositionalAll(io, &contents, 0);
     try testing.expectEqualStrings("new", contents[0..len]);
+}
+
+test "bounded input reads reject oversized regular files before allocating" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const contents = "data";
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = contents });
+    const file = try tmp.dir.openFile(io, "input", .{});
+    defer file.close(io);
+
+    try testing.expectError(error.StreamTooLong, readBoundedInput(io, testing.failing_allocator, file, contents.len - 1));
+    const bytes = try readBoundedInput(io, testing.allocator, file, contents.len);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(contents, bytes);
 }
 
 test "a rejected container does not replace the previous file" {
