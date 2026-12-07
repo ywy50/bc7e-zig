@@ -3008,126 +3008,35 @@ fn handleAlphaBlock(
         params7.has_alpha = true;
 
         var selectors_temp: [16]i32 = undefined;
-        const disable_faster_part_selection = false;
 
         var solution_index: u32 = 0;
         while (solution_index < num_solutions) : (solution_index += 1) {
             const trial_partition = solutions[solution_index].index;
-            const pPartition = tables.partition2[trial_partition * 16 ..][0..16];
-
-            var subset_colors: [2][16]ColorQuad = undefined;
-            var subset_total_colors7 = [2]u32{ 0, 0 };
-            var subset_pixel_index7: [2][16]i32 = undefined;
-            var subset_selectors7: [2][16]i32 = undefined;
-            var subset_results7: [2]CompressorResults = undefined;
-
-            for (0..16) |idx| {
-                const p = pPartition[idx];
-                subset_colors[p][subset_total_colors7[p]] = pPixels[idx];
-                subset_pixel_index7[p][subset_total_colors7[p]] = @intCast(idx);
-                subset_total_colors7[p] += 1;
-            }
-
-            var trial_err: u64 = 0;
-            var subset: u32 = 0;
-            while (subset < 2) : (subset += 1) {
-                const pResults = &subset_results7[subset];
-                pResults.best_overall_err = 0;
-                pResults.low_endpoint = ColorQuad.set(0, 0, 0, 0);
-                pResults.high_endpoint = ColorQuad.set(0, 0, 0, 0);
-                pResults.pbits = .{ 0, 0 };
-                pResults.selectors = &subset_selectors7[subset];
-                pResults.selectors_temp = &selectors_temp;
-
-                const err = colorCellCompression(
-                    7,
-                    &params7,
-                    pResults,
-                    pComp_params,
-                    subset_total_colors7[subset],
-                    subset_colors[subset][0..subset_total_colors7[subset]],
-                    (num_solutions <= 2) or disable_faster_part_selection,
-                );
-
-                trial_err += err;
-                if (trial_err > best_err) break;
-            }
+            var split: Split2 = .{};
+            const trial_err = compressTwoSubsets(
+                7,
+                pPixels,
+                trial_partition,
+                &params7,
+                pComp_params,
+                &selectors_temp,
+                num_solutions <= 2,
+                best_err,
+                &split,
+            );
 
             if (trial_err < best_err) {
                 best_err = trial_err;
-                opt_results.mode = 7;
-                opt_results.index_selector = 0;
-                opt_results.rotation = 0;
-                opt_results.partition = trial_partition;
-
-                for (0..2) |s| {
-                    for (0..subset_total_colors7[s]) |i| {
-                        const pixel_index = subset_pixel_index7[s][i];
-                        opt_results.selectors[@intCast(pixel_index)] = subset_selectors7[s][i];
-                    }
-                    opt_results.low[s] = subset_results7[s].low_endpoint;
-                    opt_results.high[s] = subset_results7[s].high_endpoint;
-                    opt_results.pbits[s][0] = subset_results7[s].pbits[0];
-                    opt_results.pbits[s][1] = subset_results7[s].pbits[1];
-                }
+                acceptTwoSubsets(&opt_results, &split, 7, trial_partition, true);
             }
         }
 
-        if (num_solutions > 2 and opt_results.mode == 7 and !disable_faster_part_selection) {
+        if (num_solutions > 2 and opt_results.mode == 7) {
             const trial_partition = opt_results.partition;
-            const pPartition = tables.partition2[trial_partition * 16 ..][0..16];
+            var split: Split2 = .{};
+            const trial_err = compressTwoSubsets(7, pPixels, trial_partition, &params7, pComp_params, &selectors_temp, true, best_err, &split);
 
-            var subset_colors: [2][16]ColorQuad = undefined;
-            var subset_total_colors7 = [2]u32{ 0, 0 };
-            var subset_pixel_index7: [2][16]i32 = undefined;
-            var subset_selectors7: [2][16]i32 = undefined;
-            var subset_results7: [2]CompressorResults = undefined;
-
-            for (0..16) |idx| {
-                const p = pPartition[idx];
-                subset_colors[p][subset_total_colors7[p]] = pPixels[idx];
-                subset_pixel_index7[p][subset_total_colors7[p]] = @intCast(idx);
-                subset_total_colors7[p] += 1;
-            }
-
-            var trial_err: u64 = 0;
-            var subset: u32 = 0;
-            while (subset < 2) : (subset += 1) {
-                const pResults = &subset_results7[subset];
-                pResults.best_overall_err = 0;
-                pResults.low_endpoint = ColorQuad.set(0, 0, 0, 0);
-                pResults.high_endpoint = ColorQuad.set(0, 0, 0, 0);
-                pResults.pbits = .{ 0, 0 };
-                pResults.selectors = &subset_selectors7[subset];
-                pResults.selectors_temp = &selectors_temp;
-
-                const err = colorCellCompression(
-                    7,
-                    &params7,
-                    pResults,
-                    pComp_params,
-                    subset_total_colors7[subset],
-                    subset_colors[subset][0..subset_total_colors7[subset]],
-                    true,
-                );
-
-                trial_err += err;
-                if (trial_err > best_err) break;
-            }
-
-            if (trial_err < best_err) {
-                best_err = trial_err;
-                for (0..2) |s| {
-                    for (0..subset_total_colors7[s]) |i| {
-                        const pixel_index = subset_pixel_index7[s][i];
-                        opt_results.selectors[@intCast(pixel_index)] = subset_selectors7[s][i];
-                    }
-                    opt_results.low[s] = subset_results7[s].low_endpoint;
-                    opt_results.high[s] = subset_results7[s].high_endpoint;
-                    opt_results.pbits[s][0] = subset_results7[s].pbits[0];
-                    opt_results.pbits[s][1] = subset_results7[s].pbits[1];
-                }
-            }
+            if (trial_err < best_err) acceptTwoSubsets(&opt_results, &split, 7, trial_partition, true);
         }
     }
 

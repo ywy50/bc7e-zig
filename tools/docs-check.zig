@@ -70,21 +70,12 @@ fn pagePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return copy;
 }
 
-/// Normalize a relative path: drop `.` and empty segments, apply `..`.
-fn normalize(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    var parts = std.array_list.Managed([]const u8).init(allocator);
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-        if (std.mem.eql(u8, part, "..")) {
-            if (parts.items.len > 0 and !std.mem.eql(u8, parts.items[parts.items.len - 1], "..")) {
-                _ = parts.pop();
-                continue;
-            }
-        }
-        try parts.append(part);
-    }
-    return std.mem.join(allocator, "/", parts.items);
+/// Resolve a Markdown link against its containing page using `/` separators.
+fn resolveLink(allocator: std.mem.Allocator, from: []const u8, link: []const u8) ![]const u8 {
+    // Leading slashes are separators even at the start of a link target.
+    const target = std.mem.trimStart(u8, link, "/");
+    const resolved = try std.fs.path.resolveAllocPosix(allocator, &.{ dirname(from), target });
+    return if (std.mem.eql(u8, resolved, ".")) resolved[0..0] else resolved;
 }
 
 /// Parse the front-matter block: a leading `---`, `key: value` lines, `---`.
@@ -152,12 +143,7 @@ const Context = struct {
 };
 
 fn checkLink(ctx: *Context, target: []const u8) !void {
-    const base = dirname(ctx.from);
-    const joined = if (base.len == 0)
-        try ctx.allocator.dupe(u8, target)
-    else
-        try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ base, target });
-    const resolved = try normalize(ctx.allocator, joined);
+    const resolved = try resolveLink(ctx.allocator, ctx.from, target);
     const full = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ ctx.root, resolved });
     // A missing target is a broken link. Any other failure means the check
     // never saw the file, and reporting it as missing would send the edit at
@@ -500,12 +486,7 @@ fn run(init: std.process.Init) !void {
                     hit: bool = false,
 
                     fn visit(self: *@This(), link: []const u8) !void {
-                        const base = dirname(self.from);
-                        const joined = if (base.len == 0)
-                            try self.allocator.dupe(u8, link)
-                        else
-                            try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, link });
-                        const resolved = try normalize(self.allocator, joined);
+                        const resolved = try resolveLink(self.allocator, self.from, link);
                         if (std.mem.eql(u8, resolved, self.target)) self.hit = true;
                     }
                 };

@@ -30,7 +30,6 @@ const subsections = [_][]const u8{ "Added", "Changed", "Deprecated", "Removed", 
 const Section = struct {
     name: []const u8,
     version: ?[3]u64 = null,
-    date: ?[]const u8 = null,
     unreleased: bool = false,
     has_added: bool = false,
     has_removed: bool = false,
@@ -65,16 +64,6 @@ fn parseDate(text: []const u8) bool {
     const day = std.fmt.parseInt(u8, text[8..10], 10) catch return false;
     if (month < 1 or month > 12) return false;
     return day >= 1 and day <= std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month)));
-}
-
-fn orderNewer(a: [3]u64, b: [3]u64) bool {
-    if (a[0] != b[0]) return a[0] > b[0];
-    if (a[1] != b[1]) return a[1] > b[1];
-    return a[2] > b[2];
-}
-
-fn sameVersion(a: [3]u64, b: [3]u64) bool {
-    return a[0] == b[0] and a[1] == b[1] and a[2] == b[2];
 }
 
 fn formatVersion(allocator: std.mem.Allocator, v: [3]u64) ![]const u8 {
@@ -130,8 +119,6 @@ fn check(
                     const date = tail[2..];
                     if (!parseDate(date)) {
                         try problems.append(try std.fmt.allocPrint(allocator, "[{s}]: '{s}' is not a date", .{ name, date }));
-                    } else {
-                        section.date = date;
                     }
                 }
                 if (parseVersion(name)) |parsed| {
@@ -180,25 +167,20 @@ fn check(
         try problems.append(try allocator.dupe(u8, "the first section must be ## [Unreleased]"));
     }
 
-    var released: usize = 0;
     var newest: ?[3]u64 = null;
     var previous: ?[3]u64 = null;
     for (sections.items, 0..) |section, index| {
         const version = section.version orelse continue;
-        released += 1;
         if (newest == null) newest = version;
-        if (index != 0 and sections.items[index - 1].unreleased and section.date == null) {
-            // The date is already reported; nothing more to say.
-        }
         // Descending, and no duplicate.
         for (sections.items[0..index]) |earlier| {
             const other = earlier.version orelse continue;
-            if (sameVersion(other, version)) {
+            if (std.mem.eql(u64, &other, &version)) {
                 try problems.append(try std.fmt.allocPrint(allocator, "{s} appears twice", .{section.name}));
             }
         }
         if (previous) |prev| {
-            if (!orderNewer(prev, version)) {
+            if (std.mem.order(u64, &prev, &version) != .gt) {
                 try problems.append(try std.fmt.allocPrint(allocator, "{s} is not older than the section above it", .{section.name}));
             }
         }
@@ -224,7 +206,7 @@ fn check(
     };
 
     if (newest) |top| {
-        if (!sameVersion(top, declared_version)) {
+        if (!std.mem.eql(u64, &top, &declared_version)) {
             const top_text = try formatVersion(allocator, top);
             try problems.append(try std.fmt.allocPrint(
                 allocator,
