@@ -736,14 +736,16 @@ test "a mip chain is the same at every thread count" {
         const one = try generateMips(std.testing.allocator, source, space);
         defer one.deinit();
         // Reference traversal calculates both bounds for each output texel.
-        for (0..first_h) |y| {
-            for (0..first_w) |x| {
-                const x0 = mulDiv(x, w, first_w);
-                const x1 = @max(x0 + 1, mulDiv(x + 1, w, first_w));
-                const y0 = mulDiv(y, h, first_h);
-                const y1 = @max(y0 + 1, mulDiv(y + 1, h, first_h));
-                const expected = averageRegion(source, x0, y0, x1, y1, space);
-                try std.testing.expectEqual(expected, one.levels[1].at(x, y));
+        for (one.levels[0 .. one.levels.len - 1], one.levels[1..]) |prev, level| {
+            for (0..level.height) |y| {
+                for (0..level.width) |x| {
+                    const x0 = mulDiv(x, prev.width, level.width);
+                    const x1 = @max(x0 + 1, mulDiv(x + 1, prev.width, level.width));
+                    const y0 = mulDiv(y, prev.height, level.height);
+                    const y1 = @max(y0 + 1, mulDiv(y + 1, prev.height, level.height));
+                    const expected = averageRegion(prev, x0, y0, x1, y1, space);
+                    try std.testing.expectEqual(expected, level.at(x, y));
+                }
             }
         }
         for ([_]usize{ 0, 2, 5, 1000 }) |threads| {
