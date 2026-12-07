@@ -591,8 +591,8 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
     if (options.report) |path| {
         if (std.mem.eql(u8, path, "-")) {
             var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buffer);
-            try writeSweepCsv(&stdout_writer.interface, paths, rates, psnrs);
-            try stdout_writer.interface.flush();
+            writeSweepCsv(&stdout_writer.interface, paths, rates, psnrs) catch |err| failWrite(init.io, "stdout", err);
+            stdout_writer.interface.flush() catch |err| failWrite(init.io, "stdout", err);
         } else {
             // Created without truncating, checked against every file the sweep
             // read, and only then emptied: a sweep output that names the listing
@@ -619,8 +619,8 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
         }
     } else {
         var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buffer);
-        try writeSweepCsv(&stdout_writer.interface, paths, rates, psnrs);
-        try stdout_writer.interface.flush();
+        writeSweepCsv(&stdout_writer.interface, paths, rates, psnrs) catch |err| failWrite(init.io, "stdout", err);
+        stdout_writer.interface.flush() catch |err| failWrite(init.io, "stdout", err);
     }
 }
 
@@ -2273,8 +2273,8 @@ pub fn run(init: std.process.Init) !void {
             // the row should not find a file named `-` in the working directory.
             var csv_buffer_out: [512]u8 = undefined;
             var csv_stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &csv_buffer_out);
-            try csv_stdout.interface.writeAll(row);
-            try csv_stdout.interface.flush();
+            csv_stdout.interface.writeAll(row) catch |err| failWrite(init.io, "stdout", err);
+            csv_stdout.interface.flush() catch |err| failWrite(init.io, "stdout", err);
         } else {
             // Batch runs share a row file, so the size and the row have to be
             // one critical section: two writers that both read size N write at
@@ -2308,8 +2308,10 @@ pub fn run(init: std.process.Init) !void {
         if (std.mem.eql(u8, report_path, "-")) {
             var report_buffer: [4096]u8 = undefined;
             var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &report_buffer);
-            try report.write(&stdout_writer.interface, options.input, level.width, level.height, paddedTexels(level), format_name, report.carriedChannels(options.pixel_format), levels.len, report_threads, block_list[0].len, deflate_bytes, metrics, modes);
-            try stdout_writer.interface.flush();
+            report.write(&stdout_writer.interface, options.input, level.width, level.height, paddedTexels(level), format_name, report.carriedChannels(options.pixel_format), levels.len, report_threads, block_list[0].len, deflate_bytes, metrics, modes) catch |err| {
+                failWrite(init.io, "stdout", err);
+            };
+            stdout_writer.interface.flush() catch |err| failWrite(init.io, "stdout", err);
         } else {
             const file = report_file.?;
             const regular = isRegularFile(init.io, file) catch |err| failWrite(init.io, report_path, err);

@@ -670,6 +670,32 @@ if [ "$(uname -s)" = Linux ]; then
         fail=$((fail + 1))
     fi
 fi
+
+# A read-only descriptor lets the tool start and makes its stdout write fail.
+check_unwritable_stdout() {
+    name=$1
+    shift
+    status=0
+    "$tool" "$@" 1<"$png" 2>"$work/$name.err" || status=$?
+    if [ "$status" -ne 5 ]; then
+        echo "FAIL $name: exit $status, wanted 5"
+        fail=$((fail + 1))
+    elif ! grep -q "cannot write stdout" "$work/$name.err"; then
+        echo "FAIL $name: stdout write error not reported on stderr"
+        fail=$((fail + 1))
+    else
+        echo "OK   $name"
+    fi
+}
+check_unwritable_stdout report-stdout-unwritable \
+    "$png" -o "$work/full-report.dds" --report -
+check_unwritable_stdout csv-stdout-unwritable \
+    "$png" -o "$work/full-csv.dds" --csv -
+check_unwritable_stdout sweep-stdout-unwritable \
+    --preset ultrafast --sweep "$work/sweep-list.txt"
+check_unwritable_stdout sweep-report-stdout-unwritable \
+    --preset ultrafast --sweep "$work/sweep-list.txt" --report -
+
 if command -v mkfifo >/dev/null 2>&1; then
     rm -f "$work/out.fifo"
     if mkfifo "$work/out.fifo" 2>/dev/null; then

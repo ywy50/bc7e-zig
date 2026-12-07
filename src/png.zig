@@ -505,6 +505,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
         else => return error.InvalidData,
     }
     if (input.bufferedLen() != 0) return error.InvalidData;
+    // The inflater reads the footer but leaves checksum validation to us.
     if (checksum.adler != decompress.container_metadata.zlib.adler) return error.InvalidData;
 
     const has_alpha = color_type == .grey_alpha or color_type == .rgba or trns.len != 0;
@@ -585,6 +586,42 @@ test "compressed data past the end of the zlib stream is rejected" {
     try std.testing.expectEqual(@as(usize, 5), ok.width);
     try std.testing.expectEqual(@as(usize, 4), ok.height);
     try std.testing.expectEqualSlices(u8, @embedFile("png/fixtures/rgba8_5x4.rgba"), std.mem.sliceAsBytes(ok.pixels));
+}
+
+test "a bad zlib checksum is rejected even with a valid IDAT CRC" {
+    const allocator = std.testing.allocator;
+    const base = @embedFile("png/fixtures/rgba8_5x4.png");
+    var corrupt = base[0..base.len].*;
+    const idat = std.mem.indexOf(u8, base, "IDAT").?;
+    const payload_end = idat + 4 + readBe32(base[idat - 4 ..]);
+    corrupt[payload_end - 1] ^= 1;
+    repairCrcs(&corrupt);
+
+    const decoded = decode(allocator, &corrupt);
+    defer if (decoded) |valid| valid.deinit(allocator) else |_| {};
+    try std.testing.expectError(error.InvalidData, decoded);
+}
+
+test "invalid zlib header flags with a bad header check are rejected" {
+    try expectZlibFlagsRejected(0xdb);
+}
+
+test "invalid zlib header flags with a preset dictionary are rejected" {
+    // With CMF 0x78, this passes FCHECK and sets FDICT.
+    try expectZlibFlagsRejected(0xf9);
+}
+
+fn expectZlibFlagsRejected(flags: u8) !void {
+    const allocator = std.testing.allocator;
+    const base = @embedFile("png/fixtures/rgba8_5x4.png");
+    const idat = std.mem.indexOf(u8, base, "IDAT").?;
+    var corrupt = base[0..base.len].*;
+    corrupt[idat + 5] = flags;
+    repairCrcs(&corrupt);
+
+    const decoded = decode(allocator, &corrupt);
+    defer if (decoded) |valid| valid.deinit(allocator) else |_| {};
+    try std.testing.expectError(error.InvalidData, decoded);
 }
 
 /// A one-texel grey IHDR. Callers overwrite the compression byte or leave it.
