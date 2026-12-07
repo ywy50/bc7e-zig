@@ -126,15 +126,15 @@ pub fn metrics(source: []const Rgba, decoded: []const Rgba) Metrics {
 /// The zlib size of a block payload, the number the report quotes as the rate
 /// the encoder's output costs before any container overhead.
 pub fn deflateSize(allocator: std.mem.Allocator, bytes: []const u8) !usize {
-    var out = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
-    defer out.deinit();
+    // Count the zlib stream without keeping its compressed bytes.
+    const buffer = try allocator.alloc(u8, 4096);
+    defer allocator.free(buffer);
+    var out: std.Io.Writer.Discarding = .init(buffer);
     var window: [flate.max_window_len]u8 = undefined;
-    // This buffer reports a failed growth as WriteFailed. The only writer is
-    // the buffer, so that is the allocator, not a file.
-    var zlib = flate.Compress.init(&out.writer, &window, .zlib, .default) catch return error.OutOfMemory;
-    zlib.writer.writeAll(bytes) catch return error.OutOfMemory;
-    zlib.finish() catch return error.OutOfMemory;
-    return out.written().len;
+    var zlib = flate.Compress.init(&out.writer, &window, .zlib, .default) catch unreachable;
+    zlib.writer.writeAll(bytes) catch unreachable;
+    zlib.finish() catch unreachable;
+    return @intCast(out.fullCount());
 }
 
 /// Count the BC7 mode of every 16-byte block. A block with no mode bit set is
@@ -343,6 +343,25 @@ test "the deflate size is smaller than the payload it measures" {
     const noise_size = try deflateSize(testing.allocator, &noise);
     try testing.expect(noise_size > size);
     try testing.expect(noise_size > noise.len);
+}
+
+test "measuring a large deflate stream uses a fixed output buffer" {
+    const noise = try testing.allocator.alloc(u8, 128 * 1024);
+    defer testing.allocator.free(noise);
+    var prng = std.Random.DefaultPrng.init(0xc0ffee);
+    prng.random().bytes(noise);
+
+    var expected = try std.Io.Writer.Allocating.initCapacity(testing.allocator, 4096);
+    defer expected.deinit();
+    var window: [flate.max_window_len]u8 = undefined;
+    var zlib = try flate.Compress.init(&expected.writer, &window, .zlib, .default);
+    try zlib.writer.writeAll(noise);
+    try zlib.finish();
+
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    try testing.expect(expected.written().len > buffer.len);
+    try testing.expectEqual(expected.written().len, try deflateSize(fixed.allocator(), noise));
 }
 
 test "the mode histogram counts each mode and rejects an empty block" {
