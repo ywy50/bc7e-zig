@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.12"
 # dependencies = ["PyOpenGL==3.1.10", "numpy==2.5.5", "pillow==13.0.0", "texture2ddecoder==1.0.6"]
 # ///
 """Decode a DDS the tool wrote with decoders that are not the tool's own.

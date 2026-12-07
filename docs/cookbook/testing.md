@@ -446,6 +446,9 @@ zig-out/bin/bc7enc texture.png -o texture.dds --unpack unpacked.png
 uv run tools/decode-outside.py texture.dds unpacked.png
 ```
 
+The helper requires Python 3.12 or newer. Its uv lockfile records the
+package versions and distribution hashes.
+
 It prints the largest difference for each decoder and exits 1 when one exceeds
 the format's allowance: 0 for BC7, and for BC1 to BC5 0 in software and 2 on
 the card, whose interpolation is its own. Without a headless OpenGL context it
