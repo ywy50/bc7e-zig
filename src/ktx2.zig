@@ -11,10 +11,10 @@
 //! New code, MIT: see LICENSE.
 
 const std = @import("std");
-const dds = @import("dds.zig");
+const texture = @import("compressed_texture.zig");
 
-pub const Format = dds.Format;
-pub const Level = dds.Level;
+pub const Format = texture.Format;
+pub const Level = texture.Level;
 
 const identifier = "\xABKTX 20\xBB\r\n\x1A\n";
 pub const identifier_bytes = identifier;
@@ -114,7 +114,7 @@ fn buildDfd(format: Format, srgb: bool) [60]u8 {
     dfd[17] = 3; // dimension 1: 4 texels
     dfd[18] = 0;
     dfd[19] = 0;
-    dfd[20] = @intCast(dds.blockBytes(format)); // bytesPlane0
+    dfd[20] = @intCast(texture.blockBytes(format)); // bytesPlane0
     // bytesPlane1..7 remain zero, through byte 27.
 
     const samples = samplesFor(format, srgb);
@@ -139,10 +139,10 @@ pub fn write(
     srgb: bool,
     levels: []const Level,
 ) !void {
-    try dds.validateChain(format, levels);
+    try texture.validateChain(format, levels);
     if (levels[0].width != width or levels[0].height != height) return error.LengthMismatch;
 
-    const alignment = @max(@as(usize, 4), dds.blockBytes(format));
+    const alignment = @max(@as(usize, 4), texture.blockBytes(format));
     const level_count = levels.len;
     const dfd_offset = header_size + level_index_size * level_count;
     const dfd_length = dfdLength(format);
@@ -243,14 +243,14 @@ pub fn parseHeader(bytes: []const u8) !Header {
     const pixel_depth = std.mem.readInt(u32, bytes[28..32], .little);
     const layer_count = std.mem.readInt(u32, bytes[32..36], .little);
 
-    if (width == 0 or height == 0 or width > dds.max_dimension or height > dds.max_dimension) return error.BadDimensions;
+    if (width == 0 or height == 0 or width > texture.max_dimension or height > texture.max_dimension) return error.BadDimensions;
     const resolved = resolveVkFormat(vk_format) orelse return error.Unsupported;
     if (face_count != 1 or scheme != 0) return error.Unsupported;
     // The writer emits one 2D surface of block-compressed texels: a type size
     // of 1, no array layers and no depth. A reader would misparse an array.
     if (type_size != 1 or layer_count != 0 or pixel_depth != 0) return error.Unsupported;
-    if (level_count == 0 or level_count > max_levels) return error.BadMipCount;
-    if (level_count > dds.levelsFromDimensions(width, height)) return error.BadMipCount;
+    if (level_count == 0 or level_count > texture.max_levels) return error.BadMipCount;
+    if (level_count > texture.levelsFromDimensions(width, height)) return error.BadMipCount;
 
     const index_end = header_size + level_index_size * @as(usize, level_count);
     if (dfd_offset < index_end) return error.BadHeader;
@@ -318,9 +318,6 @@ fn resolveVkFormat(value: u32) ?Resolved {
     }
     return null;
 }
-
-/// The most levels a chain from a dimension of 2^24 can have.
-const max_levels = 25;
 
 test "the header parser rejects fields a reader would trust" {
     var level0: [64]u8 = @splat(0xAA);
@@ -556,6 +553,9 @@ test "the transfer follows the declared format, not the input" {
     try std.testing.expectEqual(@as(u8, 1), buildDfd(.bc7, false)[14]);
 }
 
+// The mutation tests exercise both container parsers.
+const dds = @import("dds.zig");
+
 test "mutated container headers are rejected or parsed, never trapped" {
     var level: [64]u8 = @splat(0xAA);
     const levels = [_]Level{.{ .width = 8, .height = 8, .blocks = &level }};
@@ -612,10 +612,10 @@ fn writeDdsSample(buf: []u8, format: Format, srgb: bool, levels: []const Level) 
 /// returns inside the file that produced it.
 fn expectKtxHeader(bytes: []const u8, header: Header) !void {
     const resolved = resolveVkFormat(header.vk_format) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(header.width >= 1 and header.width <= dds.max_dimension);
-    try std.testing.expect(header.height >= 1 and header.height <= dds.max_dimension);
-    try std.testing.expect(header.level_count >= 1 and header.level_count <= max_levels);
-    try std.testing.expect(header.level_count <= dds.levelsFromDimensions(header.width, header.height));
+    try std.testing.expect(header.width >= 1 and header.width <= texture.max_dimension);
+    try std.testing.expect(header.height >= 1 and header.height <= texture.max_dimension);
+    try std.testing.expect(header.level_count >= 1 and header.level_count <= texture.max_levels);
+    try std.testing.expect(header.level_count <= texture.levelsFromDimensions(header.width, header.height));
     try std.testing.expectEqual(dfdLength(resolved.format), header.dfd_length);
     try std.testing.expect(header.dfd_offset >= header_size);
     const dfd_end = header.dfd_offset + header.dfd_length;
@@ -750,10 +750,10 @@ fn expectParsedHeader(file: []const u8, header: Header) !void {
     try std.testing.expectEqual(@as(usize, std.mem.readInt(u32, file[48..52], .little)), header.dfd_offset);
     try std.testing.expectEqual(@as(usize, std.mem.readInt(u32, file[52..56], .little)), header.dfd_length);
 
-    try std.testing.expect(header.width > 0 and header.width <= dds.max_dimension);
-    try std.testing.expect(header.height > 0 and header.height <= dds.max_dimension);
+    try std.testing.expect(header.width > 0 and header.width <= texture.max_dimension);
+    try std.testing.expect(header.height > 0 and header.height <= texture.max_dimension);
     try std.testing.expect(header.level_count > 0);
-    try std.testing.expect(header.level_count <= dds.levelsFromDimensions(header.width, header.height));
+    try std.testing.expect(header.level_count <= texture.levelsFromDimensions(header.width, header.height));
     const index_end = header_size + level_index_size * header.level_count;
     try std.testing.expect(header.dfd_offset >= index_end);
     const dfd_end = std.math.add(usize, header.dfd_offset, header.dfd_length) catch return error.Overflow;

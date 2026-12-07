@@ -13,10 +13,9 @@
 
 const std = @import("std");
 const flate = std.compress.flate;
-const dds = @import("dds.zig");
 
 pub const Rgba = [4]u8;
-pub const Format = dds.Format;
+pub const Format = @import("compressed_texture.zig").Format;
 
 const max_value: f64 = 255.0;
 

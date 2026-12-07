@@ -7,25 +7,10 @@
 //! New code, MIT: see LICENSE.
 
 const std = @import("std");
+const texture = @import("compressed_texture.zig");
 
-pub const Format = enum {
-    /// BC1 with no alpha; Vulkan BC1_RGB.
-    bc1,
-    /// BC1 with punch-through alpha; Vulkan BC1_RGBA. DDS uses the same DXGI
-    /// value as bc1.
-    bc1_rgba,
-    bc3,
-    bc4,
-    bc5,
-    bc7,
-};
-
-pub const Level = struct {
-    width: usize,
-    height: usize,
-    /// `ceil(width/4) * ceil(height/4) * blockBytes(format)` bytes.
-    blocks: []const u8,
-};
+pub const Format = texture.Format;
+pub const Level = texture.Level;
 
 pub const Header = struct {
     width: usize,
@@ -48,10 +33,7 @@ pub fn dxgiFormat(format: Format, srgb: bool) u32 {
 }
 
 pub fn blockBytes(format: Format) usize {
-    return switch (format) {
-        .bc1, .bc1_rgba, .bc4 => 8,
-        .bc3, .bc5, .bc7 => 16,
-    };
+    return texture.blockBytes(format);
 }
 
 /// The byte size of one level: its block count times the block size.
@@ -62,14 +44,13 @@ pub fn blockBytes(format: Format) usize {
 /// `linearSizeFits` reports whether the result is representable in the DDS
 /// header.
 pub fn levelSize(format: Format, width: usize, height: usize) usize {
-    std.debug.assert(width <= max_dimension and height <= max_dimension);
-    return ((width + 3) / 4) * ((height + 3) / 4) * blockBytes(format);
+    return texture.levelSize(format, width, height);
 }
 
 /// The largest width or height `validateChain` accepts, in texels. A square
 /// BC7 image at this bound is 2^48 bytes, so the limit is on each axis rather
 /// than on a size anyone encodes.
-pub const max_dimension: usize = 1 << 24;
+pub const max_dimension: usize = texture.max_dimension;
 
 /// Whether a level's payload fits `dwPitchOrLinearSize`, which is a u32. The
 /// DDS header cannot describe a larger level, so the writer must refuse it
@@ -85,22 +66,7 @@ pub fn linearSizeFits(format: Format, width: usize, height: usize) bool {
 /// level after the first is half the previous size (rounded down, never below
 /// 1). A chain may stop before 1x1.
 pub fn validateChain(format: Format, levels: []const Level) !void {
-    if (levels.len == 0) return error.NoLevels;
-    var prev_w: usize = 0;
-    var prev_h: usize = 0;
-    for (levels, 0..) |level, i| {
-        if (level.width == 0 or level.height == 0) return error.BadDimensions;
-        if (level.width > max_dimension or level.height > max_dimension) return error.BadDimensions;
-        if (level.blocks.len != levelSize(format, level.width, level.height)) return error.LengthMismatch;
-        if (i != 0) {
-            if (prev_w == 1 and prev_h == 1) return error.BadMipChain;
-            const want_w = @max(@as(usize, 1), prev_w / 2);
-            const want_h = @max(@as(usize, 1), prev_h / 2);
-            if (level.width != want_w or level.height != want_h) return error.BadMipChain;
-        }
-        prev_w = level.width;
-        prev_h = level.height;
-    }
+    return texture.validateChain(format, levels);
 }
 
 /// Write a complete DDS file: the 148-byte DX10 header, then each level.
@@ -174,7 +140,7 @@ pub fn parseHeader(bytes: []const u8) !Header {
     const linear_size = std.mem.readInt(u32, bytes[20..24], .little);
 
     if (width == 0 or height == 0 or width > max_dimension or height > max_dimension) return error.BadDimensions;
-    if (mip_count == 0 or mip_count > max_levels) return error.BadMipCount;
+    if (mip_count == 0 or mip_count > texture.max_levels) return error.BadMipCount;
     // A file cannot claim more levels than its base dimensions can halve to.
     if (mip_count > levelsFromDimensions(width, height)) return error.BadMipCount;
     const format = fromDxgiFormat(dxgi_format) orelse return error.Unsupported;
@@ -198,16 +164,10 @@ pub fn parseHeader(bytes: []const u8) !Header {
     };
 }
 
-/// The most levels a chain from a dimension of 2^24 can have.
-const max_levels = 25;
-
 /// The levels a full chain from these dimensions has: the larger axis halved
 /// down to 1.
 pub fn levelsFromDimensions(width: usize, height: usize) usize {
-    var largest = @max(width, height);
-    var count: usize = 1;
-    while (largest > 1) : (count += 1) largest /= 2;
-    return count;
+    return texture.levelsFromDimensions(width, height);
 }
 
 /// The block format a DXGI identifier names. BC1_RGBA shares BC1's identifiers,

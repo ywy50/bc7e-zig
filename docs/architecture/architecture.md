@@ -41,6 +41,9 @@ src/
   tool.zig            argument parsing and the encode pipeline (step 3)
 ```
 
+`compressed_texture.zig` defines the block formats, encoded mip levels and
+mip-chain validation shared by both container writers.
+
 ## Data flow
 
 The encoder is block-in, block-out. A caller supplies sixteen RGBA8 texels
