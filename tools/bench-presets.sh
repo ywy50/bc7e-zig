@@ -105,6 +105,8 @@ for preset in ${PRESETS:-ultrafast veryfast fast basic slow veryslow slowest}; d
     fi
     psnr=-
     if [ -z "${NO_PSNR:-}" ]; then
+        # A preset that omits its report must not inherit the previous PSNR.
+        rm -f "$out/report"
         "$binary" --preset "$preset" --threads "$threads" --srgb --report "$out/report" "$@" \
             "$picture" -o "$out/out.ktx2" >/dev/null
         psnr=$(awk '$1 == "rgb" { print $4 }' "$out/report")

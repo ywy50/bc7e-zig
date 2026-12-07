@@ -70,7 +70,11 @@ ms() {
     local expect="$1"
     shift
     local best=999999999 start end elapsed produced bytes
+    # The output path is the last argument in all six commands. Clear it
+    # before starting the clock so each timed run has to produce its own file.
+    for produced in "$@"; do :; done
     for _ in 1 2 3; do
+        rm -f "$produced" || return 1
         start=$("$clock_bin") || start=
         "$@" >/dev/null 2>&1 || {
             echo "bench: command failed; not recording a time" >&2
@@ -89,10 +93,7 @@ ms() {
                 return 1
                 ;;
         esac
-        # The output path is the last argument. A short file from a run that
-        # still exited 0 must not be the fastest sample.
-        produced=
-        for produced in "$@"; do :; done
+        # A missing or short file from a run that exited 0 is no sample.
         bytes=$(wc -c <"$produced") || {
             echo "bench: cannot verify $produced; this time decides nothing" >&2
             return 1
