@@ -85,6 +85,7 @@ pub fn blockTexels(allocator: std.mem.Allocator, img: Image) ![]Rgba8 {
     const blocks_y = (std.math.add(usize, img.height, 3) catch return error.LengthMismatch) / 4;
     const block_count = std.math.mul(usize, blocks_x, blocks_y) catch return error.LengthMismatch;
     const texels = try allocator.alloc(Rgba8, std.math.mul(usize, block_count, 16) catch return error.LengthMismatch);
+    if (block_count == 0) return texels;
     for (0..blocks_y) |by| {
         for (0..blocks_x) |bx| {
             const at = (by * blocks_x + bx) * 16;
@@ -249,6 +250,7 @@ pub fn applyAlphaFrom(source: Image, mask: Image) error{LengthMismatch}!struct {
     if (mask.pixels.len != try pixelCount(mask.width, mask.height)) return error.LengthMismatch;
     const width = @min(source.width, mask.width);
     const height = @min(source.height, mask.height);
+    if (width == 0) return .{ .width = width, .height = height };
     for (0..height) |y| {
         for (0..width) |x| {
             const at = y * source.width + x;
@@ -596,6 +598,17 @@ test "alpha comes from the mask's green channel over the top-left overlap" {
     var one = [_]Rgba8{.{ 0, 0, 0, 0 }};
     try std.testing.expectError(error.LengthMismatch, applyAlphaFrom(Image{ .width = 2, .height = 2, .pixels = &one }, Image.init(1, 1, &one)));
     try std.testing.expectError(error.LengthMismatch, applyAlphaFrom(Image.init(1, 1, &one), Image{ .width = 2, .height = 2, .pixels = &one }));
+}
+
+test "zero-width images skip empty rows" {
+    const tall = Image.init(0, std.math.maxInt(usize) - 3, &.{});
+    const covered = try applyAlphaFrom(tall, tall);
+    try std.testing.expectEqual(tall.width, covered.width);
+    try std.testing.expectEqual(tall.height, covered.height);
+
+    const texels = try blockTexels(std.testing.allocator, tall);
+    defer std.testing.allocator.free(texels);
+    try std.testing.expectEqual(@as(usize, 0), texels.len);
 }
 
 test "a mip bin edge on a wide image does not overflow" {
