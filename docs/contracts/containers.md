@@ -102,8 +102,10 @@ without following a substituted symlink.
 It reports `OutputChanged` if the path now names a different file or a
 non-regular entry. If the path is gone, the rename publishes the staged file
 there. A failed check, write, or sync leaves the previous file in place. On
-POSIX, the temporary file's read and write mode bits are limited to the
-destination's, subject to the process umask.
+POSIX, the container data is staged and published with read and write mode
+bits limited to the destination's, subject to the process umask. If the owner
+needs read permission to open the verification handle, the tool grants it on
+the empty staging file and restores the original mode before writing data.
 
 A symlink is written through the handle opened for the alias check after the
 container is validated in memory, so the target is updated and the link itself

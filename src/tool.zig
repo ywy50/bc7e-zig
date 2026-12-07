@@ -849,12 +849,23 @@ fn publishRegularFile(
         .default_file;
     var atomic = try dir.createFileAtomic(io, dest, .{ .replace = true, .permissions = permissions });
     defer atomic.deinit(io);
-    try atomic.file.writePositionalAll(io, bytes, 0);
     if (!atomic.file_exists) return error.LengthMismatch;
     const tmp_name = std.fmt.hex(atomic.file_basename_hex);
-    const staged = try atomic.dir.openFile(io, &tmp_name, .{});
-    var staged_open = true;
-    defer if (staged_open) staged.close(io);
+    var read_file: ?std.Io.File = null;
+    defer if (read_file) |file| file.close(io);
+    if (comptime @hasDecl(Permissions, "toMode")) {
+        const mode = (try atomic.file.stat(io)).permissions.toMode();
+        if (mode & 0o400 == 0) {
+            // Acquire the readback handle while the staging file is empty.
+            // Restore the mode, including the umask, before writing any data.
+            try atomic.file.setPermissions(io, .fromMode(mode | 0o400));
+            read_file = try atomic.dir.openFile(io, &tmp_name, .{});
+            try atomic.file.setPermissions(io, .fromMode(mode));
+        }
+    }
+    try atomic.file.writePositionalAll(io, bytes, 0);
+    if (read_file == null) read_file = try atomic.dir.openFile(io, &tmp_name, .{});
+    const staged = read_file.?;
     // On Windows the write-only atomic handle cannot query file attributes.
     if ((try staged.stat(io)).size != bytes.len) return error.LengthMismatch;
     var readback: [64 * 1024]u8 = undefined;
@@ -870,7 +881,7 @@ fn publishRegularFile(
     // Drop this handle before the rename. Windows refuses to replace a file
     // another handle still has open.
     staged.close(io);
-    staged_open = false;
+    read_file = null;
     try atomic.file.sync(io);
 
     // Use the same directory handle as the rename even if the parent path
@@ -3716,6 +3727,37 @@ test "a rejected container does not replace the previous file" {
     ktx_bytes[ktx_bytes.len - 1] ^= 0xFF;
     try publishRegularFile(io, tmp.dir, ktx_dest, ktx_staged.written(), ktx_identity, .default_file, .ktx2, .bc7, false, &levels);
     try expectFileContents(tmp.dir, ktx_dest, ktx_bytes);
+}
+
+test "a container publish preserves a write-only destination mode" {
+    const Permissions = std.Io.File.Permissions;
+    if (comptime !@hasDecl(Permissions, "toMode")) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dest = "out.dds";
+    const mode: std.posix.mode_t = 0o200;
+    const permissions: Permissions = .fromMode(mode);
+    const identity = blk: {
+        const file = try tmp.dir.createFile(io, dest, .{ .permissions = permissions });
+        defer file.close(io);
+        try file.writePositionalAll(io, "KEEP", 0);
+        break :blk try openFileIdentity(io, file);
+    };
+
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
+    var bytes = std.Io.Writer.Allocating.init(testing.allocator);
+    defer bytes.deinit();
+    try dds.write(&bytes.writer, .bc7, 4, 4, false, &levels);
+    try publishRegularFile(io, tmp.dir, dest, bytes.written(), identity, permissions, .dds, .bc7, false, &levels);
+
+    const published = try tmp.dir.openFile(io, dest, .{ .mode = .write_only });
+    defer published.close(io);
+    try testing.expectEqual(mode, (try published.stat(io)).permissions.toMode() & 0o777);
+    try published.setPermissions(io, .fromMode(0o600));
+    try expectFileContents(tmp.dir, dest, bytes.written());
 }
 
 test "a container publish rejects a symlink substituted for the destination" {
