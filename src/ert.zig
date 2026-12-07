@@ -1321,11 +1321,11 @@ fn levelSettingsAccepted(settings: Settings) bool {
 /// `blocks` in place and counts each write from each component pass.
 ///
 /// With `settings.multithreading` set and at least `min_multithreading_blocks`
-/// blocks, the level is split into `settings.threads` ranges, as upstream's
-/// OpenMP loop does: each worker gets `total / threads` consecutive blocks and
-/// the last gets the remainder. The split changes the bytes — every worker
-/// starts with an empty match history — which is upstream's behaviour too, so
-/// a byte comparison pins the thread count on both sides.
+/// blocks, a request of zero uses the CPU count and the worker count is
+/// clamped to 1 through 128. With more than one worker, each range gets
+/// `total / workers` consecutive blocks and the last also gets the remainder.
+/// Each range starts with an empty match history, so pin the worker count on
+/// both sides of a byte comparison.
 pub fn applyLevel(
     allocator: std.mem.Allocator,
     blocks: []u8,

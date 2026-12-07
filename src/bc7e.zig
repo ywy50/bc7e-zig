@@ -3563,6 +3563,8 @@ fn handleOpaqueBlockMode6(
 }
 
 /// Compress one block of 16 RGBA8 texels into 16 BC7 bytes.
+/// Uses this compilation's code. Batch calls through `compressBlocks` or
+/// `compressBlocksThreaded` use the selected kernel.
 pub fn compressBlock(pixels: *const [16][4]u8, params: *const Params) [16]u8 {
     var block: [16]u8 = undefined;
     compressBlockInto(&block, pixels, params);
@@ -3677,8 +3679,8 @@ pub const kernel_symbol_prefix = "bc7enc_bc7e_";
 
 const Kernel = *const fn ([*]u8, [*]const [4]u8, usize, *const Params) callconv(.c) void;
 
-/// The level names `build.zig` linked kernels for; empty inside a kernel
-/// object and on targets other than x86-64.
+/// The kernel names linked by `build.zig`. Empty inside a kernel object.
+/// Outside x86-64, the only possible entry is ReleaseSafe's `base`.
 const linked_kernels: []const []const u8 = if (@hasDecl(build_options, "bc7e_kernels")) build_options.bc7e_kernels else &.{};
 
 fn ownKernel(blocks: [*]u8, pixels: [*]const [4]u8, count: usize, params: *const Params) callconv(.c) void {
@@ -3737,10 +3739,9 @@ fn kernel() Kernel {
     return best;
 }
 
-/// Which code the encoder runs on this machine: `build` for the compilation's
-/// own code, `base` for its target without safety checks, or the feature
-/// level of the kernel chosen at run time. The
-/// bytes do not depend on it.
+/// The kernel the batch encoder uses on this machine. `build` is the
+/// compilation's own code, `base` is its target without safety checks, and
+/// `v2` or `v3` names the x86-64 feature level. The kernel preserves the bytes.
 pub fn kernelName() []const u8 {
     const usable = usableKernels();
     return usable.items[usable.len - 1].name;

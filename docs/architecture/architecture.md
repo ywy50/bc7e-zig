@@ -52,23 +52,28 @@ An image whose width or height is not a multiple of four is padded first.
 The tool repeats the last row and column, which is the upstream convention.
 
 ```
-RGBA8 texels ──► per-block extract ──► bc7e.compressBlock ──► 16 bytes
-                 (16 x RGBA8)           (params: preset+metric)
+RGBA8 image ──► image.blockTexels ──► bc7e.compressBlocksThreaded ──► BC7 payload
+                (16 texels/block)    (params: preset + metric)       (16 bytes/block)
 ```
 
 `bc7e` is per-block pure: a block's output depends only on its 16 texels and
 the parameters, never on neighbouring blocks. Inside a block its texel loops
-are 16-lane vectors. The kernel selection in
-[decision 0008](../decisions/0008-bc7e-kernels.md) preserves the output bytes.
-Block independence makes parallel encoding safe. The RDO pass is the
-exception: it deliberately looks at neighbouring blocks to find matches, and it
-runs after all blocks are encoded.
+are 16-lane vectors. On x86-64, the build links kernels for feature levels
+the target does not guarantee. ReleaseSafe also links a kernel for the
+build target with safety checks disabled, on every architecture. Batch
+encoding uses the highest usable kernel and produces the same bytes with
+each one. [Decision 0008](../decisions/0008-bc7e-kernels.md) records the kernel
+choices and measurements. Block independence makes parallel encoding safe.
+The RDO pass looks at neighbouring blocks to find matches, so it runs after
+all blocks are encoded.
 
 `bc7enc.compressBlock` is the scalar alternative, selected with
-`--bc7-encoder scalar`. It has the same call shape, the same texel and block
-order and the same purity, so the tool's block extraction, mip chain,
-container writers and worker split are shared; only the per-block encoder
-changes.
+`--bc7-encoder scalar`. Its single-block API writes to a caller-provided
+buffer and returns whether it used the alpha path. Both BC7 encoders share the
+tool's block extraction, mip chain and container writers. Their batch encoders
+schedule work differently: bc7e claims chunks from a shared counter, and the
+scalar encoder gives each worker a fixed range. Both preserve the same block
+order regardless of scheduling.
 
 `ert.applyLevel` is the post-process. It takes the encoded level in place, the
 padded block-major source texels and the block grid, and runs `ert.cpp`'s ERT
@@ -76,10 +81,11 @@ over one base encoding in the upstream per-format shapes: BC1 with its
 three-colour flags and the decode named by `Bc1Settings.approx` (the tool fills
 that from `--bc1-approx`, so the scoring decode follows the flag), BC3 alpha
 then colour, BC4 one channel, BC5 red then green, BC7 whole blocks. With
-`Settings.multithreading` set — the default, upstream's own — a level of at
-least 4096 blocks is split into `Settings.threads` consecutive ranges before
-that per-format work, so each worker's match history starts empty and the bytes
-are upstream's for that thread count; `--rdo-sequential` is upstream's `-zt`.
+`Settings.multithreading` enabled and at least 4096 blocks, the pass can split
+the level into consecutive ranges. A request of zero uses the CPU count, and
+the resulting worker count is clamped to 1 through 128. Each range starts
+with an empty match history, so changing the count can change the bytes.
+`--rdo-sequential` is upstream's `-zt` and uses one range.
 The tool runs it after every level is encoded and before the container write,
 for every `--pixel-format`, when `--rdo-lambda` is above zero.
 

@@ -166,8 +166,8 @@ pub const Bc1Options = struct {
     level: u8 = 18,
     allow_3color: bool = false,
     transparent_black: bool = false,
-    /// The BC1 decode the encoder's tables and the RDO scoring use, matching
-    /// upstream's `-n`/`-m`/`-r` options.
+    /// The BC1 decode variant for RDO scoring and output measurements.
+    /// The CLI also passes it to `rgbcx.init` to select the encoding tables.
     approx: rgbcx.Bc1Approx = .ideal,
 };
 
@@ -1656,6 +1656,13 @@ fn encodeBlocks(allocator: std.mem.Allocator, job: *const BlockJob, count: usize
     for (workers[0..spawned]) |worker_thread| worker_thread.join();
 }
 
+/// Return a row-major block payload for `img`, repeating the edge texels in
+/// partial blocks. The caller frees the result with `allocator`.
+///
+/// For BC1 or BC3, call `rgbcx.init(bc1.approx)` before encoding. The block
+/// encoder reads the shared tables, so select the approximation before
+/// starting concurrent encodes and keep it fixed while they run.
+/// The BC7 path uses a temporary arena for its block-major texels and workers.
 pub fn encodeLevel(
     allocator: std.mem.Allocator,
     img: image.Image,

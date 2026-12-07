@@ -68,16 +68,15 @@ bc7enc report
   colour channels' squared error into one MSE, and `rgba` pools all four, which
   is how the original's RGB and RGBA lines differ. The alpha channel of an
   opaque picture therefore reads `inf`.
-- **A channel the format does not carry prints `-`**, and so does a pooled row
-  that would include one. BC4 reports `r` and uses dashes for `g`, `b`, `a`,
-  `rgb` and `rgba`. BC5 reports `r` and `g` and uses dashes for `b`, `a`, `rgb`
-  and `rgba`.
-  These labels name the decoded channels. The report compares them with the
-  source channels selected by `--bc4-channel` or `--bc5-channels`, in order.
-  The original prints uncarried rows computed against decoded zeros, which is
-  visible as a single-digit PSNR on a fine encode; `psnr` refuses the same
-  comparison (`--format bc4 --channel g` is an error) and the report follows
-  it, because a number that measures nothing is worse than a dash.
+- **A channel the format does not carry prints `-`**, as does any pooled row
+  that includes a missing channel. BC4 reports `r` and BC5 reports `r` and
+  `g`. Both show dashes for `b`, `a`, `rgb` and `rgba`. BC4 also shows a
+  dash for `g`. These labels name the decoded channels. The report compares
+  them with the source channels selected by `--bc4-channel` or
+  `--bc5-channels`, in order. The original computes the missing rows against
+  decoded zeros, which can produce single-digit PSNR even on a fine encode.
+  The `psnr` tool rejects comparisons for missing channels, including
+  `--format bc4 --channel g`.
 - **`psnr per bit`** is the original's derived figure, `psnr / bits_per_texel *
   10000`, quoted for the pooled RGB and RGBA figures against the rate above. It
   is quality against rate rather than either alone, which is why a picture that
@@ -180,9 +179,11 @@ exclusive lock, because two batch runs that both observed size N would both
 write at N and one row would be lost; a filesystem that reports
 `FileLocksUnsupported` still gets the row, with a warning that concurrent runs
 sharing it may lose one. A run adds a row rather than rewriting the file, and
-rows from many runs accumulate into one log. A path that names the input or
-container is refused (`CsvIsInput`, `CsvIsOutput`). If `--csv` and `--report`
-name the same file, the run exits 2 with `ReportIsCsv`.
+rows from many runs accumulate into one log. A CSV path that aliases the input,
+alpha mask, container or unpacked PNG is refused. The input and container
+collisions are reported as `CsvIsInput` and `CsvIsOutput`, respectively.
+When `--csv` and `--report` name the same file, the run exits 2 with
+`ReportIsCsv`.
 
 On a 5x4 BC1-or-BC7 picture the original's row and this tool's agree on the
 lambda and the PSNR and differ only in the rate, by the ratio of miniz's deflate

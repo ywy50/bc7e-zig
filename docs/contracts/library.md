@@ -34,9 +34,11 @@ The metric is `Metric.perceptual` or `Metric.linear`, replacing the upstream
 
 ## Guarantees
 
-- **Texels** are `[4]u8`, RGBA, row-major, top row first, with no padding
-  between rows. The pixel slice holds `block_count * 16` texels; the block
-  slice holds `block_count` blocks of 16 bytes.
+- **Texels** are `[4]u8` RGBA and are grouped into consecutive 4x4 blocks.
+  Within each block, texels are row-major with the top row first. For an
+  image stored as full scanlines, use `image.blockTexels` to gather the
+  blocks before calling the batch encoder. The pixel slice holds
+  `block_count * 16` texels and the output slice holds `block_count * 16` bytes.
 - **Block order** is row-major over the block grid.
 - **Purity.** A block's bytes depend only on its 16 texels and `params`.
   Two calls with the same input produce the same bytes, in any order, on any
@@ -48,11 +50,13 @@ The metric is `Metric.perceptual` or `Metric.linear`, replacing the upstream
   level and for ARM64.
 - **Kernels.** On x86-64 the module carries the encoder compiled for
   x86-64-v2 and x86-64-v3 wherever the build's own target does not guarantee
-  them, and the first call picks the highest the CPU supports
-  ([decision 0008](../decisions/0008-bc7e-kernels.md)). `bc7e.kernelName`
-  returns `build`, `base`, `v2` or `v3`; `base` is the build's own target without
-  safety checks, which a `ReleaseSafe` build links on every architecture. `OpaqueSettings`, `AlphaSettings` and `Params`
-  are `extern struct` so every kernel reads the same layout.
+  them. `init` and the batch encoders select and cache the highest usable
+  kernel. Direct calls to `compressBlock` use the current compilation's code.
+  `bc7e.kernelName` reports the batch choice as `build`, `base`, `v2` or `v3`.
+  A ReleaseSafe build links `base` on every architecture, compiled for the
+  build's target with safety checks disabled. `OpaqueSettings`, `AlphaSettings`
+  and `Params` are `extern struct` so every kernel reads the same layout.
+  See [decision 0008](../decisions/0008-bc7e-kernels.md).
 - **Partial blocks.** A caller whose image is not a multiple of four fills the
   edge itself; the library sees 16 texels per block. The tool repeats the last
   row and column.
@@ -109,12 +113,11 @@ are stated here because an undocumented difference would be a defect:
 - **A mode 3 cell packed as one colour, or through the average-colour path,
   keeps p-bits of zero.** The one-colour packers (`packMode24ToOneColor`) and the
   average-colour pack write endpoints, selectors and error but never the p-bits;
-  modes 2 and 4 have none, and mode 3 has two per endpoint, which
-  `encodeBc7Block` then writes from the result. Upstream reads those fields from
-  a result structure it never initialised there, so its bytes at those two p-bit
-  positions are whatever the register held. The port initialises them to zero,
-  which makes the output deterministic; a reader of such a block sees endpoints
-  at or next to the one-colour value, a shift of at most one quantisation step.
+  modes 2 and 4 have none, and mode 3 has one per endpoint, two per subset.
+  `encodeBc7Block` writes both bits for the subset from the result. Upstream
+  reads those bits from a result structure it never initialised there.
+  The port initialises them to zero for deterministic output. The decoded
+  endpoints are within one quantisation step of the one-colour value.
   The committed fixtures and the 623-case sweep match the reference, so the
   choice coincides with the reference build's output on those images.
 - **A mode 6 trial whose endpoints match keeps selector 0.** The 16-weight
@@ -213,7 +216,7 @@ on the page named, so this is an inventory rather than a second statement:
 
 | Module | Public surface | Guarantees live in |
 |---|---|---|
-| `image` | `Image`, `Rgba8`, `ColorSpace`, `srgbToLinear`, `linearToSrgb`, `average4`, `extractBlock`, `blockTexels`, `generateMips`, `generateMipsThreaded`, `MipChain`, `flipVertically`, `applyAlphaFrom` | the mip policy in [decision 0004](../decisions/0004-tool-inputs-containers.md); `generateMipsThreaded` splits each level's rows over a thread count (0 is one per CPU, a CPU count of zero is one worker, and a request above 64 is capped there) and returns the chain `generateMips` does at every count, which the test `a mip chain is the same at every thread count` pins; `srgbToLinear` reads a 256-entry compile-time table tested against the runtime formula within four times `f32` machine epsilon in relative error; `generateMips` rejects an image with a zero dimension as `EmptyImage` and a pixel count that does not match its dimensions as `LengthMismatch`; `blockTexels` rejects that same mismatched count, and a block grid whose texel count does not fit `usize`, as `LengthMismatch`; `flipVertically` reverses rows in place, is a no-op for an empty image or fewer than two rows, and returns `LengthMismatch` when the buffer length does not match; `applyAlphaFrom` pastes a mask's green channel into the source's alpha over the shared top-left area, returns the covered size, and checks both buffers' lengths the same way; `extractBlock` and `blockTexels` read the 4x4 blocks the encoders and the RDO pass share, repeating the image's last row and column where a block runs past the edge |
+| `image` | `Image`, `Rgba8`, `ColorSpace`, `srgbToLinear`, `linearToSrgb`, `average4`, `extractBlock`, `blockTexels`, `generateMips`, `generateMipsThreaded`, `MipChain`, `flipVertically`, `applyAlphaFrom` | the mip policy in [decision 0004](../decisions/0004-tool-inputs-containers.md); `generateMipsThreaded` splits each level's rows over a thread count (0 is one per CPU, a CPU count of zero is one worker, and a request above 64 is capped there) and returns the chain `generateMips` does at every count, which the test `a mip chain is the same at every thread count` pins; `srgbToLinear` reads a 256-entry compile-time table checked against the runtime formula with a relative tolerance of four times the `f32` machine epsilon; `generateMips` rejects an image with a zero dimension as `EmptyImage` and a pixel count that does not match its dimensions as `LengthMismatch`; `blockTexels` rejects that same mismatched count, and a block grid whose texel count does not fit `usize`, as `LengthMismatch`; `flipVertically` reverses rows in place, is a no-op for an empty image or fewer than two rows, and returns `LengthMismatch` when the buffer length does not match; `applyAlphaFrom` pastes a mask's green channel into the source's alpha over the shared top-left area, returns the covered size, and checks both buffers' lengths the same way; `extractBlock` and `blockTexels` read the 4x4 blocks the encoders and the RDO pass share, repeating the image's last row and column where a block runs past the edge |
 | `png` | `decode`, `DecodedImage`, `encode` | [`png-input.md`](png-input.md) |
 | `dds` | `Format`, `Level`, `Header`, `blockBytes`, `levelSize`, `linearSizeFits`, `validateChain`, `write`, `parseHeader`, `dxgiFormat`, `max_dimension` | [`containers.md`](containers.md) |
 | `ktx2` | `Level`, `Header`, `write`, `parseHeader`, `vkFormat`, `hasSrgbVariant`, `header_size`, `level_index_size`, `identifier_bytes` | [`containers.md`](containers.md) |
@@ -244,7 +247,10 @@ and `Texture.PNG` are still one file. On Windows a path whose final component is
 reserved device name (`CON`, `NUL`, `AUX`, `PRN`, `COM1`–`COM9`, `LPT1`–`LPT9`,
 with or without an extension) is refused before it is opened.
 
-The other functions return errors and allocate only through the allocator they are given.
+Allocation and ownership depend on the entry point. For example,
+`tool.encodeLevel` returns a caller-owned payload but uses a temporary arena
+for BC7 scratch storage. `png.decode` also uses a temporary arena and returns
+pixels owned by the caller.
 
 ## Scalar BC7
 
@@ -795,13 +801,16 @@ settings are ignored and the sequential bytes come out.
 **A block the scoring decoder rejects** stops its range where it is: the blocks
 before it keep their new bytes, the rest of that range keeps the old ones, and
 the call still succeeds, on one thread and on many. Upstream ignores
-`reduce_entropy`'s return value, so this is its behaviour too. `applyLevel`
-returns an error only for an argument it cannot use, and it checks that before
-any range starts, so a threaded level does not report success after writing
-nothing. A non-finite or negative lambda, a non-positive RMS ratio, a negative
-smooth-block deviation, or a custom smooth scale that is non-finite or negative
-is `error.InvalidBlock`. The tool never passes a block its own encoder did not
-emit.
+`reduce_entropy`'s return value, so this is its behaviour too. The tool passes
+blocks produced by its own encoders.
+
+`applyLevel` validates the payload, grid and settings before starting any
+range. The lambda and smooth-block deviation must be finite and nonnegative,
+the RMS ratio must be finite and positive, and a custom smooth scale must be
+finite and nonnegative. Invalid values return `error.InvalidBlock`.
+Allocation and CPU-count lookup errors also propagate. If spawning a worker
+fails, the call joins workers already started and returns the spawn error.
+Those workers may already have modified their ranges.
 
 Two committed 256x256 fixtures per format pin the port to the reference: the
 same source encoded at `OMP_NUM_THREADS=1` and at `OMP_NUM_THREADS=4`, both of
