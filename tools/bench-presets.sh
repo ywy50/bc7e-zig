@@ -61,6 +61,8 @@ fi
 
 : >"$out/rows"
 want=0
+# Split preset names on whitespace without expanding them against the cwd.
+set -f
 for preset in ${PRESETS:-ultrafast veryfast fast basic slow veryslow slowest}; do
     want=$((want + 1))
     # Each timed run must leave its own container, even if the encoder exits 0.
