@@ -11,10 +11,12 @@ is the decoded quality the same, and how fast is the port.
 
 ## Build the reference
 
-The vendored tree is old enough that current CMake and GCC need workarounds,
-and the byte target is the SSE2 ISPC build without fast-math. Use the script:
+Fetch the pinned upstream source before building the reference. The
+byte-comparison target is the SSE2 ISPC build without fast-math. The build
+script applies the compiler flags needed by the original source.
 
 ```bash
+tools/fetch-upstream.sh
 tools/build-reference.sh
 ```
 
@@ -28,9 +30,10 @@ It writes `zig-out/reference/bc7enc` (SSE2, the exactness oracle) and
 source in `vendor/` is not patched.
 
 A machine without ISPC, such as a CI runner, can still build the part of the
-oracle that covers BC1-BC5 and the scalar BC7 encoder:
+oracle that covers BC1, BC3, BC4, BC5 and the scalar BC7 encoder:
 
 ```bash
+tools/fetch-upstream.sh
 tools/build-reference.sh zig-out/reference-nobc7e --no-bc7e
 ```
 
