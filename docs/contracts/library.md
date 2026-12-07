@@ -637,6 +637,11 @@ pub fn reduceEntropy(
   block through this path.
 - **Scales.** `block_mse_scales`, when given and at least `num_blocks` long,
   overrides the computed smooth-block scale for entries greater than zero.
+  At a zero smoothness threshold, a flat block has normalized deviation 0
+  and a varying block has normalized deviation 1. These are the limits
+  as the threshold approaches zero from above. The test
+  "ERT scores flat blocks with a zero smoothness threshold" pins a BC4 match
+  that removes one code of error from each texel of the second block.
 - **Out-params.** `total_modified` is incremented once per block written and is
   not reset, as upstream does; the caller starts it at zero.
 - **No allocation and no I/O.** The hash table and work buffers are on the
@@ -644,10 +649,11 @@ pub fn reduceEntropy(
 - **Return value.** `false` means an argument was out of range or a block could
   not be decoded; nothing is claimed about the bytes in that case. Valid
   arguments and blocks return true.
-- **Exactness.** For the same blocks, pixels, parameters and callback, the
-  output bytes and the modified count are those of the pinned `ert.cpp`. The
-  f32 operation order, the Deflate cost tables, the `hash_hsieh` arithmetic,
-  the 256-block hash reset and the always-compiled continue handling are kept.
+- **Exactness.** With the same blocks, pixels, parameters and callback, the
+  output bytes and modified count match the pinned `ert.cpp` except in the
+  zero-threshold flat-block case above. The f32 operation order, the Deflate
+  cost tables, the `hash_hsieh` arithmetic, the 256-block hash reset and the
+  always-compiled continue handling are kept.
   `ERT_FAVOR_REP0_MATCHES` is 0 upstream, so REP0 matches are never favoured in
   the port either.
 

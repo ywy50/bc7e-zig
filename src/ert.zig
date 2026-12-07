@@ -474,9 +474,13 @@ pub fn reduceEntropy(
 
         const max_std_dev = computeBlockMaxStdDev(p_pixels.ptr, block_width, block_height, num_comps);
 
-        var yl = clampf(max_std_dev / params.max_smooth_block_std_dev, 0.0, 1.0);
-        yl = yl * yl;
-        var smooth_block_mse_scale = lerp(params.smooth_block_max_mse_scale, 1.0, yl);
+        const yl: f32 = if (params.max_smooth_block_std_dev > 0.0)
+            clampf(max_std_dev / params.max_smooth_block_std_dev, 0.0, 1.0)
+        else if (max_std_dev == 0.0)
+            0.0
+        else
+            1.0;
+        var smooth_block_mse_scale = lerp(params.smooth_block_max_mse_scale, 1.0, yl * yl);
 
         if (block_mse_scales) |scales| {
             if (scales[block_index] > 0.0) {
@@ -2036,6 +2040,22 @@ test "ERT matches upstream with the non-default settings" {
 
 fn unpackNone(_: [*]const u8, _: *[16]Rgba, _: u32, _: ?*anyopaque) bool {
     return true;
+}
+
+test "ERT scores flat blocks with a zero smoothness threshold" {
+    const base = [2][8]u8{
+        .{ 10, 20, 0, 0, 0, 0, 0, 0 },
+        .{ 11, 20, 0, 0, 0, 0, 0, 0 },
+    };
+    const pixels: [32]Rgba = @splat(.{ 10, 0, 0, 255 });
+
+    for ([_]f32{ 0.0, 18.0 }) |threshold| {
+        var blocks = base;
+        const settings = Settings{ .lambda = 1.0, .max_smooth_block_std_dev = threshold };
+        const modified = try applyLevel(std.testing.allocator, std.mem.asBytes(&blocks), &pixels, 2, 1, .bc4, settings, .{});
+        try std.testing.expectEqual(@as(u32, 1), modified);
+        try std.testing.expectEqualSlices(u8, &base[0], &blocks[1]);
+    }
 }
 
 test "invalid arguments are rejected before any work" {
