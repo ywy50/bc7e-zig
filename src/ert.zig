@@ -243,8 +243,7 @@ fn i32Window(v: u32) ?i32 {
 /// most the pass can address. Upstream casts with a plain `int`, which is
 /// implementation-defined past `INT_MAX`; the port refuses such a payload
 /// instead of trapping on the cast in a checked build.
-fn blockCountFits(byte_len: usize, block_bytes: usize) bool {
-    _ = block_bytes;
+fn payloadFitsWindow(byte_len: usize) bool {
     return byte_len <= std.math.maxInt(i32);
 }
 
@@ -1140,10 +1139,7 @@ fn applyRange(
         .bc3, .bc5, .bc7 => 16,
     };
     if (blocks.len % block_bytes != 0) return error.LengthMismatch;
-    // The pass indexes blocks and window offsets as `int`, as upstream does;
-    // a payload past that range cannot be addressed, so it is refused rather
-    // than trapping on the cast in a checked build.
-    if (!blockCountFits(blocks.len, block_bytes)) return error.TooManyBlocks;
+    if (!payloadFitsWindow(blocks.len)) return error.TooManyBlocks;
     const num_blocks: u32 = @intCast(blocks.len / block_bytes);
     // Checked in 64 bits: the product of two large dimensions must compare
     // unequal instead of trapping.
@@ -1344,7 +1340,7 @@ pub fn applyLevel(
         .bc3, .bc5, .bc7 => 16,
     };
     if (blocks.len % block_bytes != 0) return error.LengthMismatch;
-    if (!blockCountFits(blocks.len, block_bytes)) return error.TooManyBlocks;
+    if (!payloadFitsWindow(blocks.len)) return error.TooManyBlocks;
     const num_blocks: u32 = @intCast(blocks.len / block_bytes);
     if (@as(u64, blocks_x) * @as(u64, blocks_y) != num_blocks) return error.LengthMismatch;
     if (block_pixels.len < @as(usize, num_blocks) * 16) return error.LengthMismatch;
@@ -1367,8 +1363,7 @@ pub fn applyLevel(
             try std.Thread.getCpuCount()
         else
             1;
-        const requested = workerCount(settings.threads, cpus);
-        break :blk if (requested > 1) requested else 1;
+        break :blk workerCount(settings.threads, cpus);
     };
     if (threads == 1) {
         return applyRange(allocator, blocks, block_pixels, blocks_x, blocks_y, format, settings, bc1, null);
@@ -2147,13 +2142,12 @@ test "a block payload past the pass's int range is refused, not trapped" {
     // byte length is the bound: 2^31-1 bytes is the most it can name. Building
     // one would need 2 GiB, so the bound is checked through the predicate the
     // guard uses.
-    try std.testing.expect(blockCountFits(std.math.maxInt(i32), 16));
-    try std.testing.expect(blockCountFits(std.math.maxInt(i32), 8));
-    try std.testing.expect(!blockCountFits(@as(usize, std.math.maxInt(i32)) + 1, 16));
+    try std.testing.expect(payloadFitsWindow(std.math.maxInt(i32)));
+    try std.testing.expect(!payloadFitsWindow(@as(usize, std.math.maxInt(i32)) + 1));
     // One 16-byte block past the largest multiple of 16 that fits in a signed
     // 32-bit byte offset: 2^31 bytes, which is 2^27 blocks. The block count
     // itself would fit in `u32`; the byte length is what the pass refuses.
-    try std.testing.expect(!blockCountFits(@as(usize, std.math.maxInt(i32) / 16) * 16 + 16, 16));
+    try std.testing.expect(!payloadFitsWindow(@as(usize, std.math.maxInt(i32) / 16) * 16 + 16));
 }
 
 test "the BC1 scoring defaults accept punch-through blocks" {
