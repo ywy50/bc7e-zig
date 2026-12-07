@@ -476,6 +476,7 @@ pub fn reduceEntropy(
             0.0
         else
             1.0;
+        // A large smooth scale can round away the 1.0 endpoint in the lerp.
         var smooth_block_mse_scale = if (yl == 1.0)
             1.0
         else
@@ -764,8 +765,10 @@ pub fn reduceEntropy(
     }
 
     if (params.debug_output) {
+        // An empty pass has zero events and reports zero for both rates.
+        const block_count: f32 = @floatFromInt(@max(num_blocks, 1));
         std.debug.print("Total smooth blocks: {d:.2}%\n", .{
-            @as(f32, @floatFromInt(total_smooth_blocks)) * 100.0 / @as(f32, @floatFromInt(num_blocks)),
+            @as(f32, @floatFromInt(total_smooth_blocks)) * 100.0 / block_count,
         });
 
         std.debug.print("Match length histogram:\n", .{});
@@ -776,7 +779,7 @@ pub fn reduceEntropy(
 
         std.debug.print("Total second matches: {d} {d:.2}%\n", .{
             total_second_matches,
-            @as(f32, @floatFromInt(total_second_matches)) * 100.0 / @as(f32, @floatFromInt(num_blocks)),
+            @as(f32, @floatFromInt(total_second_matches)) * 100.0 / block_count,
         });
         std.debug.print("Secod match length histogram:\n", .{});
         hist_i = MIN_MATCH_LEN;
@@ -2096,6 +2099,31 @@ test "ERT keeps the distortion cost for varying blocks at a large smooth scale" 
     var values: [16]u8 = undefined;
     decode.decodeBc4Values(&blocks[1], &values);
     try testing.expectEqual(@as([16]u8, @splat(100)), values);
+}
+
+test "rough BC4 blocks keep their distortion cost at a large smooth scale" {
+    const base = [2][8]u8{
+        .{ 100, 100, 0, 0, 0, 0, 0, 0 },
+        .{ 101, 101, 0, 0, 0, 0, 0, 0 },
+    };
+    var pixels: [32]Rgba = @splat(.{ 100, 0, 0, 255 });
+    for (pixels[16..], 0..) |*pixel, i| {
+        pixel[0] = if (i % 2 == 0) 90 else 112;
+    }
+    for ([_]f32{ 1.0, 33_554_432.0 }) |scale| {
+        var blocks = base;
+        const settings = Settings{
+            .lambda = 0.001,
+            .max_smooth_block_std_dev = 10,
+            .smooth_scale = scale,
+            .custom_smooth_scale = true,
+        };
+        const modified = try applyLevel(testing.allocator, std.mem.asBytes(&blocks), &pixels, 2, 1, .bc4, settings, .{});
+        try testing.expectEqual(@as(u32, 1), modified);
+        // The second endpoint can match without changing the decoded texels.
+        const expected = [2][8]u8{ base[0], .{ 101, 100, 0, 0, 0, 0, 0, 0 } };
+        try testing.expectEqual(expected, blocks);
+    }
 }
 
 test "invalid arguments are rejected before any work" {

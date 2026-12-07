@@ -660,10 +660,14 @@ pub fn reduceEntropy(
   endpoint to zero in `f32`. The test "ERT keeps the distortion cost for
   varying blocks at a large smooth scale" pins a BC4 case where the zero
   weight let a replacement raise mean squared error from 1 to 26.
+  The test "rough BC4 blocks keep their distortion cost at a large smooth
+  scale" checks that a BC4 replacement keeps MSE at 121, where the zero
+  weight previously let it rise to 122.
 - **Out-params.** `total_modified` is incremented once per block written and is
   not reset, as upstream does; the caller starts it at zero.
 - **No allocation and no I/O.** The hash table and work buffers are on the
-  stack. Debug output, when enabled, goes to stderr.
+  stack. Debug output, when enabled, goes to stderr. An empty pass reports
+  0.00% for smooth blocks and second matches.
 - **Return value.** `false` means an argument was out of range or a block could
   not be decoded; nothing is claimed about the bytes in that case. Valid
   arguments and blocks return true.
