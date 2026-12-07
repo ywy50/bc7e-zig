@@ -4510,6 +4510,48 @@ test "linear selector scores match the scalar distance in every texel lane" {
     }
 }
 
+test "cell luma and chroma lanes match scalar bits before scoring" {
+    var prng = std.Random.DefaultPrng.init(0x7bc7e2126);
+    const random = prng.random();
+    const edges = [_]ColorQuad{
+        ColorQuad.set(0, 0, 0, 0),
+        ColorQuad.set(255, 255, 255, 255),
+        ColorQuad.set(255, 0, 0, 0),
+        ColorQuad.set(0, 255, 0, 255),
+        ColorQuad.set(0, 0, 255, 0),
+    };
+
+    for (0..64) |trial| {
+        const count: u32 = @intCast(1 + trial % 16);
+        var pixels: [16]ColorQuad = undefined;
+        for (pixels[0..count], 0..) |*pixel, i| {
+            if (trial < 16) {
+                pixel.* = edges[i % edges.len];
+            } else {
+                for (&pixel.c) |*component| component.* = random.int(u8);
+            }
+        }
+
+        var cell: CellTexels = .{ .px = texelLanes(pixels[0..count], count) };
+        if (count <= 8) fillCellChroma(8, &cell) else fillCellChroma(16, &cell);
+        const y_lanes: [16]f32 = cell.y;
+        const cr_lanes: [16]f32 = cell.cr;
+        const cb_lanes: [16]f32 = cell.cb;
+        for (0..16) |i| {
+            const pixel = if (i < count) pixels[i] else ColorQuad.set(0, 0, 0, 0);
+            // Use the scalar transform in sumColorDistanceRgb before it squares
+            // or truncates the differences.
+            const r = toF(pixel.c[0]);
+            const g = toF(pixel.c[1]);
+            const b = toF(pixel.c[2]);
+            const y = r * @as(f32, 0.2126) + g * @as(f32, 0.7152) + b * @as(f32, 0.0722);
+            const expected: [3]f32 = .{ y, r - y, b - y };
+            const actual: [3]f32 = .{ y_lanes[i], cr_lanes[i], cb_lanes[i] };
+            try std.testing.expectEqual(@as([3]u32, @bitCast(expected)), @as([3]u32, @bitCast(actual)));
+        }
+    }
+}
+
 test "least-squares endpoint lanes match the scalar fit bit for bit" {
     var prng = std.Random.DefaultPrng.init(0x7bc7e);
     const random = prng.random();
