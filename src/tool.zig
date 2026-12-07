@@ -421,6 +421,15 @@ fn listingText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return std.unicode.wtf16LeToWtf8Alloc(arena, units);
 }
 
+fn checkWindowsSweepPath(path: []const u8) std.Io.Dir.PathNameError!void {
+    // A listing can exceed the fixed UTF-16 buffer that Windows directory
+    // I/O uses. Each WTF-8 byte contributes at most one UTF-16 code unit.
+    const max_units = std.os.windows.PATH_MAX_WIDE;
+    if (path.len <= max_units) return;
+    const units = std.unicode.calcWtf16LeLen(path) catch return error.BadPathName;
+    if (units > max_units) return error.NameTooLong;
+}
+
 /// The lambda sweep: encode each image once, run ERT at each of
 /// `sweep_lambdas`, and write upstream's `graph5.csv` shape — one row per
 /// lambda with the mean rate and PSNR, then each picture's own figures.
@@ -478,6 +487,9 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
         _ = image_scratch.reset(.retain_capacity);
         const image_alloc = image_scratch.allocator();
 
+        if (builtin.os.tag == .windows) {
+            checkWindowsSweepPath(path) catch |err| failRead(init.io, path, err);
+        }
         refuseReservedDevice(init.io, path, true);
         const file = workDir(init.io).openFile(init.io, path, .{}) catch |err| {
             failRead(init.io, path, err);
@@ -746,7 +758,17 @@ fn bufferedWriteError(writer: *const std.Io.File.Writer) anyerror {
     return error.WriteFailed;
 }
 
+fn ambiguousWindowsOutputName(path: []const u8) bool {
+    // Ordinary absolute paths can lose trailing dots and spaces during open.
+    // Atomic publication looks up the basename relative to the parent and
+    // can keep those characters, pointing the two operations at different files.
+    const name = std.fs.path.basenameWindows(path);
+    if (std.mem.trimEnd(u8, name, ". ").len == name.len) return false;
+    return !std.mem.startsWith(u8, path, "\\\\?\\") and !std.os.windows.hasCommonNtPrefix(u8, path);
+}
+
 fn openOutputFile(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.File {
+    if (builtin.os.tag == .windows and ambiguousWindowsOutputName(path)) return error.BadPathName;
     // Windows needs read access to query file identity and kind on this handle.
     return workDir(io).createFile(io, path, .{ .read = builtin.os.tag == .windows, .truncate = false });
 }
@@ -2411,6 +2433,18 @@ test "a listing BOM is encoding, not part of the first path" {
     try testing.expectEqualStrings("\xff\xfeabc", odd[0]);
 }
 
+test "Windows sweep paths use the UTF-16 path limit" {
+    const max_units = std.os.windows.PATH_MAX_WIDE;
+    const long_line: [max_units + 1]u8 = @splat('a');
+    const paths = try listingPaths(testing.allocator, &long_line);
+    defer testing.allocator.free(paths);
+    try testing.expectError(error.NameTooLong, checkWindowsSweepPath(paths[0]));
+    try checkWindowsSweepPath(paths[0][0..max_units]);
+
+    const multibyte: [max_units / 2 + 1][2]u8 = @splat(.{ 0xc3, 0xa9 });
+    try checkWindowsSweepPath(std.mem.sliceAsBytes(&multibyte));
+}
+
 /// One fuzz input: a sweep listing. A UTF-16 BOM decodes to the same WTF-8 a
 /// byte-swapped read of its units produces; anything else is kept as bytes.
 /// Each path is one non-blank line of that text, trimmed. A trap or a leak fails.
@@ -3019,6 +3053,14 @@ test "windows reserved device names are recognised with an extension" {
     try testing.expect(!isReservedDeviceName("COM10"));
     try testing.expect(!isReservedDeviceName("photo.dds"));
     try testing.expect(!isReservedDeviceName("-"));
+}
+
+test "Windows output names with trailing dots or spaces are ambiguous outside the verbatim namespace" {
+    try testing.expect(ambiguousWindowsOutputName("C:\\textures\\image.ktx2."));
+    try testing.expect(ambiguousWindowsOutputName("textures/image.dds "));
+    try testing.expect(!ambiguousWindowsOutputName("C:\\textures\\image.ktx2"));
+    try testing.expect(!ambiguousWindowsOutputName("\\\\?\\C:\\textures\\image.ktx2."));
+    try testing.expect(!ambiguousWindowsOutputName("\\??\\C:\\textures\\image.dds "));
 }
 
 test "the default output extension uses native path rules" {

@@ -52,6 +52,11 @@ PNG inputs and alpha masks have a 1 GiB read limit. Sweep listings have a
 memory for the read. It also enforces the limit during the read. The test
 `bounded input reads reject oversized regular files before allocating` checks
 early refusal and acceptance of a file exactly at the limit.
+On Windows, a sweep reports a listed picture path that exceeds the Windows
+UTF-16 path limit as a read error (exit 3).
+
+On Windows, an ordinary output path whose filename ends in a dot or space
+is refused before that file is opened (exit 5).
 
 ## `--version`
 
