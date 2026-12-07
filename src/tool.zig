@@ -865,9 +865,11 @@ fn publishRegularFile(
     // another handle still has open.
     staged.close(io);
     staged_open = false;
-
     try atomic.file.sync(io);
-    if (regularOutputIdentity(io, dir, dest)) |now| {
+
+    // Use the same directory handle as the rename even if the parent path
+    // now resolves to a different directory.
+    if (regularOutputIdentity(io, atomic.dir, atomic.dest_sub_path)) |now| {
         if (!FileIdentity.unchanged(expected, now)) return error.OutputChanged;
     } else |err| switch (err) {
         error.FileNotFound => {},
@@ -3684,4 +3686,30 @@ test "a rejected container does not replace the previous file" {
     try testing.expectEqual(ktx_got.len, try ktx_file.readPositionalAll(io, ktx_got, 0));
     try testing.expectEqualSlices(u8, ktx_staged.written(), ktx_got);
     try checkContainer(ktx_got, .ktx2, .bc7, false, &levels);
+}
+
+test "a container publish rejects a symlink substituted for the destination" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dest = "out.dds";
+    const original = "original.dds";
+    const identity = blk: {
+        const file = try tmp.dir.createFile(io, dest, .{ .read = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, "KEEP", 0);
+        break :blk try openFileIdentity(io, file);
+    };
+    try tmp.dir.rename(dest, tmp.dir, original, io);
+    try tmp.dir.symLink(io, original, dest, .{});
+
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
+    var staged = std.Io.Writer.Allocating.init(testing.allocator);
+    defer staged.deinit();
+    try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
+    try testing.expectError(error.OutputChanged, publishRegularFile(io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels));
+    try testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, dest, .{ .follow_symlinks = false })).kind);
 }

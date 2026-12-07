@@ -97,7 +97,8 @@ another output already opened, and only then writes. For a regular destination
 entry, the tool writes the container to a temporary file in the same directory
 and reads it back in 64 KiB chunks to verify every byte. After the header parser
 checks the verified bytes against the encoded levels, the tool syncs the staged
-file and checks the destination again before renaming.
+file and checks the destination again in the directory used by the rename,
+without following a substituted symlink.
 It reports `OutputChanged` if the path now names a different file or a
 non-regular entry. If the path is gone, the rename publishes the staged file
 there. A failed check, write, or sync leaves the previous file in place. On

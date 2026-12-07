@@ -18,6 +18,8 @@ before the report. Anything else is a file the tool creates, refuses to alias
 with its other inputs and outputs, and truncates only if it is a regular file.
 For regular files, the report, sweep CSV, and unpacked PNG hold an exclusive
 file lock from truncation through the write and any short-write rollback.
+With the lock held, concurrent runs that open the same file write one
+complete output at a time.
 The tool warns and proceeds if the filesystem reports `FileLocksUnsupported`.
 
 ## What it holds
