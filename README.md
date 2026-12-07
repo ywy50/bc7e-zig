@@ -62,9 +62,10 @@ Building the port needs **Zig 0.17.1**.
 
 ## Install a release
 
-Releases carry five archives: Linux x86-64 and ARM64 (static), Windows x86-64,
-and macOS x86-64 and ARM64. Each has a `.sha256` beside it, and the release
-also carries one `checksums.txt` listing all five.
+Releases carry five archives. The static Linux x86-64 and ARM64 binaries
+target kernel 5.10 or later. The Windows x86-64 binary targets Windows 10 or
+later, and the macOS x86-64 and ARM64 binaries target macOS 15 or later. Each
+archive has a `.sha256` beside it, and `checksums.txt` lists all five.
 
 Download, verify, and unpack. The `awk` step keeps only the line for the
 archive being installed, so `checksums.txt` can list the rest:

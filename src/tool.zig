@@ -1539,16 +1539,8 @@ fn inferFormat(path: []const u8) OutputFormat {
 }
 
 fn defaultOutput(allocator: std.mem.Allocator, input: []const u8, extension: []const u8) ![]u8 {
-    var end = input.len;
-    if (std.mem.lastIndexOfScalar(u8, input, '.')) |dot| {
-        const slash = std.mem.lastIndexOfAny(u8, input, "/\\");
-        const name_start = if (slash) |at| at + 1 else 0;
-        // A dot that begins the final component names a hidden file. It is
-        // not an extension, so `dir/.photo` stays `dir/.photo.dds` rather
-        // than collapsing to `dir/.dds`.
-        if (dot > name_start) end = dot;
-    }
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ input[0..end], extension });
+    const stem = std.mem.cutSuffix(u8, input, std.fs.path.extension(input)) orelse input;
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, extension });
 }
 
 const extractBlock = image.extractBlock;
@@ -2993,7 +2985,7 @@ test "windows reserved device names are recognised with an extension" {
     try testing.expect(!isReservedDeviceName("-"));
 }
 
-test "a hidden file keeps its name as the default output" {
+test "the default output extension uses native path rules" {
     // The default is INPUT with its extension replaced. A dot that begins the
     // final component is the name, not an extension: `.photo` already becomes
     // `.photo.dds`, and the same name under a directory must not become
@@ -3010,9 +3002,17 @@ test "a hidden file keeps its name as the default output" {
     const nested_options = try parsedOptions(arena, &nested);
     try testing.expectEqualStrings("dir/.photo.dds", nested_options.output);
 
-    const windows = [_][]const u8{ "bc7enc", "dir\\.photo" };
-    const windows_options = try parsedOptions(arena, &windows);
-    try testing.expectEqualStrings("dir\\.photo.dds", windows_options.output);
+    const backslash = [_][]const u8{ "bc7enc", "dir\\.photo" };
+    const backslash_options = try parsedOptions(arena, &backslash);
+    if (builtin.os.tag == .windows) {
+        try testing.expectEqualStrings("dir\\.photo.dds", backslash_options.output);
+
+        const drive_relative = [_][]const u8{ "bc7enc", "C:.photo" };
+        const drive_options = try parsedOptions(arena, &drive_relative);
+        try testing.expectEqualStrings("C:.photo.dds", drive_options.output);
+    } else {
+        try testing.expectEqualStrings("dir\\.dds", backslash_options.output);
+    }
 
     const ext = [_][]const u8{ "bc7enc", "dir/.photo.png", "--format", "ktx2" };
     const ext_options = try parsedOptions(arena, &ext);

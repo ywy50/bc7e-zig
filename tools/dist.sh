@@ -8,8 +8,8 @@
 # zig-out/dist. Zig cross-compiles each, so one Linux machine builds the whole
 # release; the packaging itself uses GNU tar, sha256sum, zip and file.
 #
-#   x86_64-linux    bc7enc-x86_64-linux.tar.gz      static, any distribution
-#   aarch64-linux   bc7enc-aarch64-linux.tar.gz     static, any distribution
+#   x86_64-linux    bc7enc-x86_64-linux.tar.gz      static
+#   aarch64-linux   bc7enc-aarch64-linux.tar.gz     static
 #   x86_64-windows  bc7enc-x86_64-windows.zip
 #   x86_64-macos    bc7enc-x86_64-macos.tar.gz
 #   aarch64-macos   bc7enc-aarch64-macos.tar.gz     ad-hoc signed by the linker
@@ -127,8 +127,7 @@ build_archive() (
     case "$target" in *-windows) exe=bc7enc.exe ;; esac
     bin="$work/build/bin/$exe"
 
-    # bc7enc links no libc, so a Linux binary runs on any distribution. A dynamic
-    # one would not, and fails here instead of in someone's hands.
+    # Check that the Linux binaries are statically linked.
     case "$target" in
     *-linux)
         command -v file >/dev/null 2>&1 || { echo "dist: 'file' is needed to check the binary is static" >&2; exit 1; }
