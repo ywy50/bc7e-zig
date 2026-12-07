@@ -2715,6 +2715,42 @@ test "a short BC4 band matches one thread when the destination starts as noise" 
     try testing.expectEqualSlices(u8, &one, &many);
 }
 
+test "BC4 worker bands cover uneven levels byte for byte" {
+    const width = 9;
+    const blocks_x = 3;
+    const block_bytes = 8;
+    var pixels: [width * 9]image.Rgba8 = undefined;
+    for (&pixels, 0..) |*pixel, i| pixel.* = .{ @truncate(i * 17), 30, 40, 255 };
+
+    const cases = [_]struct { height: usize, threads: usize }{
+        .{ .height = 9, .threads = 4 }, // Nine blocks across four uneven bands.
+        .{ .height = 1, .threads = 8 }, // Three blocks and eight requested workers.
+    };
+    for (cases) |case| {
+        const count = blocks_x * ((case.height + 3) / 4);
+        const len = count * block_bytes;
+        var one: [9 * block_bytes]u8 = @splat(0x5A);
+        var many: [9 * block_bytes]u8 = @splat(0xA5);
+        var job: BlockJob = .{
+            .img = image.Image.init(width, case.height, pixels[0 .. width * case.height]),
+            .format = .bc4,
+            .bc1 = .{},
+            .bc45 = .{ .hq = false },
+            .blocks = one[0..len],
+            .blocks_x = blocks_x,
+            .block_bytes = block_bytes,
+        };
+        try encodeBlocks(testing.allocator, &job, count, 1);
+        job.blocks = many[0..len];
+
+        // The single-thread branch bypasses the worker allocation.
+        try testing.expectError(error.OutOfMemory, encodeBlocks(std.mem.Allocator.failing, &job, count, case.threads));
+        try testing.expect(std.mem.allEqual(u8, job.blocks, 0xA5));
+        try encodeBlocks(testing.allocator, &job, count, case.threads);
+        try testing.expectEqualSlices(u8, one[0..len], many[0..len]);
+    }
+}
+
 test "the threaded BC1-BC5 encoder matches the single-threaded one" {
     const allocator = testing.allocator;
     const decoded = try png.decode(allocator, @embedFile("png/fixtures/rgb8_filters_7x5.png"));

@@ -4534,6 +4534,50 @@ test "the mode 7 endpoint table keeps upstream's running minimum" {
     }
 }
 
+test "least-squares endpoint lanes match the scalar fit bit for bit" {
+    var prng = std.Random.DefaultPrng.init(0x7bc7e);
+    const random = prng.random();
+    for ([_][]const f32{ &tables.weights2x, &tables.weights3x, &tables.weights4x }) |weights| {
+        for (0..64) |trial| {
+            const count: u32 = @intCast(1 + trial % 16);
+            var colors: [16]ColorQuad = undefined;
+            var selectors: [16]i32 = undefined;
+            for (colors[0..count], selectors[0..count]) |*color, *selector| {
+                for (&color.c) |*component| component.* = random.int(u8);
+                // A cell using only selector 0 has a singular fit.
+                selector.* = if (trial < 16) 0 else @intCast(@as(usize, random.int(u8)) % (weights.len / 4));
+            }
+            colors[0] = ColorQuad.set(0, 255, 0, 255);
+
+            var expected_low: [4]f32 = undefined;
+            var expected_high: [4]f32 = undefined;
+            for (0..4) |channel| {
+                // The scalar alpha fit works on any channel placed in alpha.
+                var scalar_colors: [16]ColorQuad = undefined;
+                for (colors[0..count], scalar_colors[0..count]) |color, *scalar| {
+                    scalar.* = color;
+                    scalar.c[3] = color.c[channel];
+                }
+                computeLeastSquaresEndpointsA(count, selectors[0..count], weights, &expected_low[channel], &expected_high[channel], scalar_colors[0..count]);
+            }
+
+            inline for (3..5) |channels| {
+                var low = Vec4.scalar(-1.0);
+                var high = Vec4.scalar(-2.0);
+                computeLeastSquaresEndpoints(channels, count, selectors[0..count], weights, &low, &high, colors[0..count]);
+                for (0..channels) |channel| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(expected_low[channel])), @as(u32, @bitCast(low.c[channel])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(expected_high[channel])), @as(u32, @bitCast(high.c[channel])));
+                }
+                if (channels == 3) {
+                    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, -1.0))), @as(u32, @bitCast(low.c[3])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, -2.0))), @as(u32, @bitCast(high.c[3])));
+                }
+            }
+        }
+    }
+}
+
 test "the alpha error term wraps in 32 bits as upstream's does" {
     try std.testing.expectEqual(@as(u64, 4), alphaErrorTerm(2, 1));
     try std.testing.expectEqual(@as(u64, 65025 * 4), alphaErrorTerm(255, 4));
