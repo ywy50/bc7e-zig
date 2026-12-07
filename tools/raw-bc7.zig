@@ -145,7 +145,8 @@ fn run(init: std.process.Init) !void {
         writeStderr(init.io, "raw-bc7: monotonic clock read failed; this time decides nothing\n");
         std.process.exit(1);
     }
-    const elapsed_ms: i64 = start.durationTo(end).toMilliseconds();
+    const elapsed_ns = start.durationTo(end).toNanoseconds();
+    const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms;
     // Same cap `bc7e.compressBlocksThreaded` just applied. The request is
     // what the caller typed; the line has to name the run that was timed.
     const requested = if (threads == 0) cpu_count else threads;
@@ -173,7 +174,7 @@ fn run(init: std.process.Init) !void {
     const line = try std.fmt.bufPrint(&out, "blocks={d} threads={d} ms={d:.3}\n", .{
         blocks.len / 16,
         used,
-        @as(f64, @floatFromInt(elapsed_ms)),
+        elapsed_ms,
     });
     writeStderr(init.io, line);
 }

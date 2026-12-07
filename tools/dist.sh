@@ -26,7 +26,7 @@
 # the Unix epoch when it is unset; owners are root; names are sorted in the C
 # locale; directory modes do not follow the caller's umask. gzip -n drops the
 # compressor's timestamp. zip has no equivalent, so its members are touched
-# and stored with TZ=UTC.
+# and stored with TZ=UTC0.
 set -eu
 
 # Name a missing packager before the cross-compile. zip, GNU tar and
@@ -199,13 +199,13 @@ build_archive() (
 
     case "$target" in
     *-windows)
-        # zip records local time and readdir order. Touch above fixed the times;
-        # the list is sorted, and TZ=UTC makes the DOS timestamp follow the epoch
-        # rather than the host's zone. An empty list is a failed stage.
+        # zip records local time and readdir order. Sort the list and use
+        # POSIX UTC so leap-aware zone files cannot shift the DOS timestamps.
+        # An empty list is a failed stage.
         (cd "$out" && find "$name" -print >"$work/zip-list")
         LC_ALL=C sort -o "$work/zip-list" "$work/zip-list"
         [ -s "$work/zip-list" ]
-        (cd "$out" && TZ=UTC zip -q -X -@ "$publish/$archive" <"$work/zip-list")
+        (cd "$out" && TZ=UTC0 zip -q -X -@ "$publish/$archive" <"$work/zip-list")
         ;;
     *)
         LC_ALL=C TZ=UTC tar -C "$out" --format=ustar --sort=name --mtime="@$epoch" \
