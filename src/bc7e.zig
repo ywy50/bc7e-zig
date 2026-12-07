@@ -4444,6 +4444,72 @@ test "the mode 7 endpoint table keeps upstream's running minimum" {
     }
 }
 
+test "linear selector scores match the scalar distance in every texel lane" {
+    const low = ColorQuad.set(11, 27, 43, 59);
+    const high = ColorQuad.set(75, 91, 107, 123);
+    var candidates: [tables.weights2.len]ColorQuad = undefined;
+    for (&candidates, tables.weights2) |*color, weight| {
+        const w: i32 = @intCast(weight);
+        for (&color.c, low.c, high.c) |*component, lo, hi| {
+            component.* = (lo * (64 - w) + hi * w + 32) >> 6;
+        }
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x53454c);
+    const random = prng.random();
+    inline for (.{ .{ 8, 5 }, .{ 16, 13 }, .{ 16, 16 } }) |shape| {
+        const count: u32 = shape[1];
+        for ([_]bool{ false, true }) |has_alpha| {
+            for ([_][4]u32{ .{ 1, 1, 1, 1 }, .{ 3, 5, 7, 1 } }) |weights| {
+                const params: CompressorParams = .{
+                    .num_selector_weights = candidates.len,
+                    .selector_weights = &tables.weights2,
+                    .weights = weights,
+                    .has_alpha = has_alpha,
+                };
+                for (0..count) |lane| {
+                    // Other live lanes alternate between exact endpoints, so
+                    // the reduction exposes this lane's float score unchanged.
+                    var pixels: [16]ColorQuad = undefined;
+                    var expected: [16]i32 = undefined;
+                    for (pixels[0..count], expected[0..count], 0..) |*pixel, *selector, i| {
+                        pixel.* = if (i % 2 == 0) low else high;
+                        selector.* = if (i % 2 == 0) 0 else candidates.len - 1;
+                    }
+                    pixels[lane] = switch (lane % 5) {
+                        0 => ColorQuad.set(0, 0, 0, 0),
+                        1 => ColorQuad.set(255, 255, 255, 255),
+                        2 => ColorQuad.set(43, 59, 75, 91), // Midpoint tie.
+                        3 => low,
+                        else => ColorQuad.set(random.int(u8), random.int(u8), random.int(u8), random.int(u8)),
+                    };
+
+                    var best: u64 = std.math.maxInt(u64);
+                    for (&candidates, 0..) |*color, index| {
+                        const texel = pixels[lane..][0..1];
+                        const distance = if (has_alpha)
+                            sumColorDistanceRgba(color, texel, false, weights)
+                        else
+                            sumColorDistanceRgb(color, texel, false, weights);
+                        if (distance <= best) {
+                            best = distance;
+                            expected[lane] = @intCast(index);
+                        }
+                    }
+
+                    const cell: CellTexels = .{ .px = texelLanes(pixels[0..count], count) };
+                    var selectors: [16]i32 = undefined;
+                    const score = evaluateLanes(8, shape[0], &low, &high, &params, count, &cell, &selectors);
+                    // These weights keep the score integral and exactly
+                    // representable in f32, so the scalar cast loses no bits.
+                    try std.testing.expectEqual(@as(u32, @bitCast(toF(best))), @as(u32, @bitCast(score)));
+                    try std.testing.expectEqualSlices(i32, expected[0..count], selectors[0..count]);
+                }
+            }
+        }
+    }
+}
+
 test "least-squares endpoint lanes match the scalar fit bit for bit" {
     var prng = std.Random.DefaultPrng.init(0x7bc7e);
     const random = prng.random();
