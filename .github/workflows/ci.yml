@@ -43,7 +43,7 @@ jobs:
           echo "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6  /tmp/shellcheck.tar.gz" \
             | sha256sum -c -
           tar -xzf /tmp/shellcheck.tar.gz -C /tmp
-          /tmp/shellcheck-v0.11.0/shellcheck -S style tools/*.sh
+          PATH="/tmp/shellcheck-v0.11.0:$PATH" tools/shellcheck.sh
       - name: Check the docs tree's structure
         run: zig build docs-check
       - name: Check the docs checker itself

@@ -540,10 +540,11 @@ case that needs the reference binary belongs in `tools/compare.sh`,
 `tools/compare-bc45.sh`, `tools/compare-scalar.sh`, `tools/compare-rdo.sh`,
 `tools/compare-decode.sh` or `tools/fuzz-compare.sh`; none of them is part of
 `zig build test`, because the normal test run must work on a machine without
-`ispc` or `cmake`. CI runs ShellCheck 0.11.0 as `shellcheck -S style tools/*.sh`
-on every push. Ubuntu 24.04's package is 0.9.0 and skips the optional checks
-`.shellcheckrc` enables, so the local run that matches CI is `zig build shellcheck`
-(that step runs `tools/shellcheck.sh`, which refuses any other version).
+`ispc` or `cmake`. CI runs `tools/shellcheck.sh` on pushes to main and on pull
+requests. The script checks `tools/*.sh` at style severity and reports diagnostics
+from sourced files in each caller's shell context. It requires ShellCheck 0.11.0
+because Ubuntu 24.04's 0.9.0 package skips optional checks in `.shellcheckrc`.
+Use `zig build shellcheck` to run the same script locally.
 A space-separated flag list or argument vector carries a `disable=SC2086`
 directive that states why the split is required.
 
@@ -572,7 +573,7 @@ the release targets instead of only cross-compiling for them. Linux x86-64
 runs the suite in the `test` job, which also cross-compiles all five archives
 and runs the Linux ARM64 binary under qemu. Intel macOS is executed by the
 release workflow on its own system. The `test` job also runs
-`shellcheck -S style` on the shell scripts, plus the two package checks —
+`tools/shellcheck.sh` on the shell scripts, plus the two package checks —
 the whitelisted tree building and testing itself, and a second project
 consuming it — because a target rooted outside `.paths` passes every other
 job, and `differential-bc7e` runs the reader-interop check alongside the

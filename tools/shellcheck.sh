@@ -4,7 +4,7 @@
 #   zig build shellcheck
 #   tools/shellcheck.sh
 #
-# CI downloads ShellCheck 0.11.0 and runs `shellcheck -S style tools/*.sh`.
+# CI uses this script with its downloaded copy of ShellCheck 0.11.0.
 # Ubuntu 24.04's package is 0.9.0, which drops the optional checks
 # .shellcheckrc enables, so a passing run of that package is not the CI run.
 set -eu
@@ -25,4 +25,4 @@ if [ "$got" != "$want" ]; then
     exit 1
 fi
 
-exec shellcheck -S style tools/*.sh
+exec shellcheck -S style --check-sourced tools/*.sh
