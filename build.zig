@@ -126,7 +126,17 @@ pub fn build(b: *std.Build) void {
         "test-filter",
         "Run only tests whose names contain this substring",
     ) orelse &.{};
-    const mod_tests = b.addTest(.{ .root_module = mod, .filters = test_filters });
+    const mod_test_root = switch (target.result.os.tag) {
+        .macos, .windows => if (optimize == .debug) blk: {
+            // Zig 0.17.1 emits invalid LLVM debug metadata for this test root.
+            const stripped = b.allocator.create(std.Build.Module) catch @panic("OOM");
+            stripped.init(b, .{ .existing = mod });
+            stripped.strip = true;
+            break :blk stripped;
+        } else mod,
+        else => mod,
+    };
+    const mod_tests = b.addTest(.{ .root_module = mod_test_root, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
     const exe_tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters });
     const run_exe_tests = b.addRunArtifact(exe_tests);
@@ -150,7 +160,7 @@ pub fn build(b: *std.Build) void {
     // test binary with no fuzz test, and it needs coverage instrumentation,
     // which Zig's own backend — the default for a Debug build on x86-64 — does
     // not emit: without it the fuzzer stops with "pcs_len was zero".
-    const fuzz_tests = b.addTest(.{ .root_module = mod, .use_llvm = true, .filters = test_filters });
+    const fuzz_tests = b.addTest(.{ .root_module = mod_test_root, .use_llvm = true, .filters = test_filters });
     const lib_test_step = b.step("test-lib", "Run the library's tests alone, built with LLVM (the --fuzz target)");
     lib_test_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
     test_step.dependOn(&run_exe_tests.step);

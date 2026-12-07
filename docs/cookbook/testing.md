@@ -12,6 +12,10 @@ Run every test:
 zig build test
 ```
 
+On macOS and Windows, `build.zig` strips debug information from the Debug
+library test binary. This avoids Zig 0.17.1's invalid LLVM debug metadata
+while keeping Debug safety checks enabled.
+
 Run only the tests whose names contain a substring. Repeat the flag to match
 any of several:
 
