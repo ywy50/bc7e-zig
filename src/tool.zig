@@ -434,9 +434,9 @@ fn listingText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 /// The numbers are this tool's: the rate is the zlib size of the payload and
 /// the distortion is the pooled figure `--report` quotes — the colour channels
 /// when the format carries them, and only the channels it carries otherwise,
-/// so a BC4 row measures red. A sweep is therefore comparable with this tool's
-/// reports and with another sweep, not byte-for-byte with the original's miniz
-/// figure.
+/// using the source channels selected for those slots. A sweep is comparable
+/// with this tool's reports and with another sweep, not byte-for-byte with the
+/// original's miniz figure.
 fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Options) !void {
     // The listing is read through a handle so its identity is known: the sweep's
     // own output must not replace it, nor any picture it names.
@@ -1701,8 +1701,8 @@ fn paddedTexels(level: image.Image) usize {
     return ((level.width + 3) / 4) * ((level.height + 3) / 4) * 16;
 }
 
-/// Place the selected source channels in the R and G slots used by the
-/// BC4 and BC5 decoders and by the report's channel labels.
+/// Place the selected source channels in the slots used by the decoders
+/// and the report's channel labels: R for BC4, and R and G for BC5.
 fn measurementSource(
     allocator: std.mem.Allocator,
     pixels: []const image.Rgba8,

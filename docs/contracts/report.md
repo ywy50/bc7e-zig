@@ -67,9 +67,10 @@ bc7enc report
   is how the original's RGB and RGBA lines differ. The alpha channel of an
   opaque picture therefore reads `inf`.
 - **A channel the format does not carry prints `-`**, and so does a pooled row
-  that would include one: BC4 carries red and BC5 red and green, so their `g`,
-  `b`, `a`, `rgb` and `rgba` rows measure nothing and are not shown as numbers.
-  The original prints those rows computed against decoded zeros, which is
+  that would include one. BC4 carries red and BC5 carries red and green.
+  These labels name the decoded channels. The report compares them with the
+  source channels selected by `--bc4-channel` or `--bc5-channels`, in order.
+  The original prints uncarried rows computed against decoded zeros, which is
   visible as a single-digit PSNR on a fine encode; `psnr` refuses the same
   comparison (`--format bc4 --channel g` is an error) and the report follows
   it, because a number that measures nothing is worse than a dash.
@@ -147,11 +148,11 @@ those characters is written as above.
 
 `avg_rate` and `avg_psnr` are the means across the listing; each picture then
 has its own rate and PSNR. The rate is the deflate bits per texel of the
-payload and the PSNR is the pooled RGB figure — the channels the format carries
-when it has fewer than three, so a BC4 sweep row measures red — both computed
-as the report computes them, so a sweep is comparable with this tool's reports and with
-another sweep — not with the original's miniz rate. The CSV goes to
-`--report FILE`, or to stdout when that is absent or `-`.
+payload. The PSNR pools RGB or the channels the format carries if it has
+fewer than three, using the report's source-channel selection. A sweep is
+comparable with this tool's reports and with another sweep. The original uses
+miniz for its rate. The CSV goes to `--report FILE`, or to stdout when that
+is absent or `-`.
 
 A sweep writes no container and takes no positional input: `--sweep` with an
 input is `SweepTakesNoInput`, with `--unpack` or `-o` is

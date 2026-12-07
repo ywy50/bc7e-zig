@@ -465,6 +465,22 @@ else
     echo "OK   sweep-matches-single"
 fi
 
+# This RGB fixture has constant opaque alpha and varying red and green.
+# Encoding its alpha in either BC4 or both BC5 slots is exact.
+opaque_png=src/png/fixtures/rgb8_4x3.png
+check bc4-report-source 0 stdout '^0\.000000,[^,]*,inf$' --pixel-format bc4 --bc4-channel 3 \
+    "$opaque_png" -o "$work/bc4-source.dds" --report - --csv -
+check bc5-report-source 0 stdout 'bc7enc report' --pixel-format bc5 --bc5-channels 3,3 \
+    "$opaque_png" -o "$work/bc5-source.dds" --report -
+if ! awk '$1 == "r" && $4 == "inf" { exact = 1 } END { exit !exact }' "$work/bc4-report-source.out" ||
+    ! awk '($1 == "r" || $1 == "g") && $4 == "inf" { exact++ } END { exit exact != 2 }' "$work/bc5-report-source.out"; then
+    echo "FAIL report-source: a decoded slot differs from the exact source channel"
+    fail=$((fail + 1))
+fi
+printf '%s\n' "$opaque_png" >"$work/sweep-source.txt"
+check sweep-source 0 stdout '^1\.000000,[^,]*,inf,[^,]*,inf$' \
+    --pixel-format bc4 --bc4-channel 3 --sweep "$work/sweep-source.txt"
+
 # A valid path longer than a small status buffer must not turn success into
 # an error after the file is already written.
 longdir=$work
