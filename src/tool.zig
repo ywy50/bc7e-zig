@@ -889,7 +889,10 @@ fn publishRegularFile(
     if (regularOutputIdentity(io, atomic.dir, atomic.dest_sub_path)) |now| {
         if (!FileIdentity.unchanged(expected, now)) return error.OutputChanged;
     } else |err| switch (err) {
-        error.FileNotFound => {},
+        error.FileNotFound => return atomic.link(io) catch |link_err| switch (link_err) {
+            error.PathAlreadyExists => error.OutputChanged,
+            else => |e| e,
+        },
         else => |e| return e,
     }
     try atomic.replace(io);
@@ -3786,4 +3789,42 @@ test "a container publish rejects a symlink substituted for the destination" {
     try testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, dest, .{ .follow_symlinks = false })).kind);
     try expectFileContents(tmp.dir, original, "KEEP");
     try expectFileContents(tmp.dir, dest, "KEEP");
+}
+
+test "a container publish preserves a file created after the destination check" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dest = "out.dds";
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
+    var staged = std.Io.Writer.Allocating.init(testing.allocator);
+    defer staged.deinit();
+    try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
+
+    const Open = struct {
+        fn run(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+            const file = io.vtable.dirOpenFile(userdata, dir, path, options) catch |err| {
+                if (err == error.FileNotFound and options.path_only and std.mem.eql(u8, path, dest)) {
+                    // Simulate a competing creator immediately after the lookup.
+                    dir.writeFile(io, .{ .sub_path = path, .data = "KEEP" }) catch unreachable;
+                }
+                return err;
+            };
+            return file;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Open.run;
+    const racing_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const identity = FileIdentity{ .device = 0, .inode = 1 };
+
+    try testing.expectError(error.OutputChanged, publishRegularFile(racing_io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, dest, "KEEP");
+
+    try tmp.dir.deleteFile(io, dest);
+    try publishRegularFile(io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels);
+    try expectFileContents(tmp.dir, dest, staged.written());
 }

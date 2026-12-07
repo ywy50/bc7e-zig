@@ -100,8 +100,9 @@ checks the verified bytes against the encoded levels, the tool syncs the staged
 file and checks the destination again in the directory used by the rename,
 without following a substituted symlink.
 It reports `OutputChanged` if the path now names a different file or a
-non-regular entry. If the path is gone, the rename publishes the staged file
-there. A failed check, write, or sync leaves the previous file in place. On
+non-regular entry. If the path is gone, publication atomically claims the
+vacant name and reports `OutputChanged` if another process claims it first.
+A failed check, write, or sync leaves the previous file in place. On
 POSIX, the container data is staged and published with read and write mode
 bits limited to the destination's, subject to the process umask. If the owner
 needs read permission to open the verification handle, the tool grants it on
