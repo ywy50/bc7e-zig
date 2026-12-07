@@ -637,7 +637,12 @@ if command -v mkfifo >/dev/null 2>&1; then
     if mkfifo "$work/out.fifo" 2>/dev/null; then
         cat "$work/out.fifo" >"$work/fifo.dds" &
         fifo_reader=$!
+        fail_before_fifo=$fail
         check output-fifo 0 stdout "level(s)" "$png" -o "$work/out.fifo"
+        if [ "$fail" -ne "$fail_before_fifo" ]; then
+            # The encoder may have exited before opening the pipe for writing.
+            kill "$fifo_reader" 2>/dev/null || true
+        fi
         wait "$fifo_reader" || true
         if [ ! -s "$work/fifo.dds" ]; then
             echo "FAIL output-fifo: the reader received nothing"

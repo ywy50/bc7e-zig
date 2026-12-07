@@ -22,7 +22,7 @@ run() {
     # Keep a passing run quiet. On failure, print the compiler or test log:
     # re-running one of these suites is the slow path, and the log is the
     # only record of which digest or build error failed.
-    log=$(mktemp)
+    local log="$work/run.log"
     if "$@" >"$log" 2>&1; then
         echo "ok    $*"
     else
