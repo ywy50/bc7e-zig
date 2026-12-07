@@ -190,8 +190,6 @@ jobs:
           tools/fetch-upstream.sh
           zig build -Doptimize=ReleaseFast
           tools/build-reference.sh zig-out/reference-nobc7e --no-bc7e
-      - name: Compare BC3, BC4 and BC5 with the reference
-        run: tools/compare-bc45.sh zig-out/reference-nobc7e/bc7enc
       - name: Compare the scalar BC7 encoder with the reference
         run: tools/compare-scalar.sh zig-out/reference-nobc7e/bc7enc
       - name: Compare the BC1-BC5 decoders with rgbcx on random blocks
@@ -264,6 +262,8 @@ jobs:
           tools/build-reference.sh
       - name: Compare every BC7 preset and metric with the reference
         run: tools/compare.sh
+      - name: Compare BC1, BC3, BC4, BC5 and source options with the reference
+        run: tools/compare-bc45.sh
       - name: Compare the RDO pass with the reference on every format
         run: tools/compare-rdo.sh
       - name: Sweep random images and odd sizes against the reference
