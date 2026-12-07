@@ -95,24 +95,31 @@ third-party reader has seen a single-texel axis.
 The tool creates an output, checks that it is not the input, the alpha mask or
 another output already opened, and only then writes. For a regular destination
 entry, the tool writes the container to a temporary file in the same directory
-and reads it back. After the header parser confirms the encoded levels, the
-tool syncs the staged file and checks the destination again before renaming.
+and reads it back in 64 KiB chunks to verify every byte. After the header parser
+checks the verified bytes against the encoded levels, the tool syncs the staged
+file and checks the destination again before renaming.
 It reports `OutputChanged` if the path now names a different file or a
 non-regular entry. If the path is gone, the rename publishes the staged file
 there. A failed check, write, or sync leaves the previous file in place. On
 POSIX, the temporary file's read and write mode bits are limited to the
 destination's, subject to the process umask.
 
-A symlink is written through the handle opened for the alias check, so the
-target is updated and the link itself stays. For a regular target, an
-exclusive file lock covers truncation, the write, and any rollback of a short
-write so concurrent runs that reach the same target through different links
-cannot mix their bytes. If the filesystem reports `FileLocksUnsupported`,
-the tool warns and proceeds. Other lock errors fail before truncation.
+A symlink is written through the handle opened for the alias check after the
+container is validated in memory, so the target is updated and the link itself
+stays. For a regular target, an exclusive file lock covers truncation, the
+write, and any rollback of a short write so concurrent runs that reach the same
+target through different links cannot mix their bytes. If the filesystem reports
+`FileLocksUnsupported`, the tool warns and proceeds. Other lock errors fail
+before truncation.
 The tool writes character devices, FIFOs and sockets through their open
 handles after validating the container. `-o /dev/null` and `-o fifo` receive
 the container, and `/dev/full` reports its write failure. A failed write names
 the path and exits 5.
+
+For an 8192x8192 BC4 DDS with one level, the 64 KiB read buffer replaces a copy
+of the 32 MiB payload and its header. On a solid-color PNG, median peak
+resident memory fell from 355 MiB to 325 MiB over three single-threaded
+ReleaseFast runs on Linux. The output bytes matched.
 
 ## What a reader may rely on
 

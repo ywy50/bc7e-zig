@@ -817,12 +817,12 @@ fn checkContainer(
     }
 }
 
-/// Write `bytes` beside `dest`, accept them only when the staged file passes
-/// `checkContainer`, then rename over `dest`. `expected` is the destination's
-/// identity from the alias check; recheck it before renaming.
+/// Write `bytes` beside `dest`, verify the staged file byte for byte and
+/// check the verified container with `checkContainer`. Sync the staged file
+/// and recheck `expected`, the destination's identity from the alias check,
+/// before renaming over `dest`.
 fn publishRegularFile(
     io: std.Io,
-    allocator: std.mem.Allocator,
     dir: std.Io.Dir,
     dest: []const u8,
     bytes: []const u8,
@@ -851,11 +851,16 @@ fn publishRegularFile(
     defer if (staged_open) staged.close(io);
     // On Windows the write-only atomic handle cannot query file attributes.
     if ((try staged.stat(io)).size != bytes.len) return error.LengthMismatch;
-    const readback = try allocator.alloc(u8, bytes.len);
-    defer allocator.free(readback);
-    const got = try staged.readPositionalAll(io, readback, 0);
-    if (got != bytes.len or !std.mem.eql(u8, readback, bytes)) return error.LengthMismatch;
-    try checkContainer(readback, container, format, srgb, levels);
+    var readback: [64 * 1024]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const chunk = readback[0..@min(readback.len, bytes.len - offset)];
+        const got = try staged.readPositionalAll(io, chunk, offset);
+        if (got != chunk.len or !std.mem.eql(u8, chunk, bytes[offset..][0..chunk.len])) return error.LengthMismatch;
+        offset += chunk.len;
+    }
+    // The file matched every byte, so parse the verified bytes in memory.
+    try checkContainer(bytes, container, format, srgb, levels);
     // Drop this handle before the rename. Windows refuses to replace a file
     // another handle still has open.
     staged.close(io);
@@ -2163,7 +2168,7 @@ pub fn run(init: std.process.Init) !void {
         const identity = out_identity;
         out_file.close(init.io);
         out_open = false;
-        publishRegularFile(init.io, arena, workDir(init.io), options.output, staged_out.written(), identity, out_stat.permissions, output_format, container_format, options.srgb, dds_levels) catch |err| {
+        publishRegularFile(init.io, workDir(init.io), options.output, staged_out.written(), identity, out_stat.permissions, output_format, container_format, options.srgb, dds_levels) catch |err| {
             failWrite(init.io, options.output, err);
         };
     } else {
@@ -3616,17 +3621,22 @@ test "a rejected container does not replace the previous file" {
     const identity = try openFileIdentity(io, existing);
     existing.close(io);
 
-    var block: [16]u8 = @splat(0xAB);
-    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
-    try testing.expectError(error.Truncated, publishRegularFile(io, testing.allocator, tmp.dir, dest, "nope", identity, private_permissions, .dds, .bc7, false, &levels));
+    // The payload fills a readback chunk on its own. The headers make both
+    // containers need a second, partial read.
+    const size = 256;
+    const blocks = try testing.allocator.alloc(u8, dds.levelSize(.bc7, size, size));
+    defer testing.allocator.free(blocks);
+    @memset(blocks, 0xAB);
+    const levels = [_]dds.Level{.{ .width = size, .height = size, .blocks = blocks }};
+    try testing.expectError(error.Truncated, publishRegularFile(io, tmp.dir, dest, "nope", identity, private_permissions, .dds, .bc7, false, &levels));
 
     var staged = std.Io.Writer.Allocating.init(testing.allocator);
     defer staged.deinit();
-    try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
+    try dds.write(&staged.writer, .bc7, size, size, false, &levels);
     var flipped = try testing.allocator.dupe(u8, staged.written());
     defer testing.allocator.free(flipped);
     flipped[flipped.len - 1] ^= 0xFF;
-    try testing.expectError(error.LengthMismatch, publishRegularFile(io, testing.allocator, tmp.dir, dest, flipped, identity, private_permissions, .dds, .bc7, false, &levels));
+    try testing.expectError(error.LengthMismatch, publishRegularFile(io, tmp.dir, dest, flipped, identity, private_permissions, .dds, .bc7, false, &levels));
 
     var kept: [4]u8 = undefined;
     {
@@ -3638,11 +3648,11 @@ test "a rejected container does not replace the previous file" {
 
     try tmp.dir.rename(dest, tmp.dir, "moved.dds", io);
     try tmp.dir.createDir(io, dest, .default_dir);
-    try testing.expectError(error.OutputChanged, publishRegularFile(io, testing.allocator, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels));
+    try testing.expectError(error.OutputChanged, publishRegularFile(io, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels));
     try tmp.dir.deleteDir(io, dest);
     try tmp.dir.rename("moved.dds", tmp.dir, dest, io);
 
-    try publishRegularFile(io, testing.allocator, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels);
+    try publishRegularFile(io, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels);
     const replaced = try tmp.dir.openFile(io, dest, .{});
     defer replaced.close(io);
     if (comptime @hasDecl(Permissions, "toMode")) {
@@ -3665,8 +3675,8 @@ test "a rejected container does not replace the previous file" {
     ktx_existing.close(io);
     var ktx_staged = std.Io.Writer.Allocating.init(testing.allocator);
     defer ktx_staged.deinit();
-    try ktx2.write(&ktx_staged.writer, .bc7, 4, 4, false, &levels);
-    try publishRegularFile(io, testing.allocator, tmp.dir, ktx_dest, ktx_staged.written(), ktx_identity, .default_file, .ktx2, .bc7, false, &levels);
+    try ktx2.write(&ktx_staged.writer, .bc7, size, size, false, &levels);
+    try publishRegularFile(io, tmp.dir, ktx_dest, ktx_staged.written(), ktx_identity, .default_file, .ktx2, .bc7, false, &levels);
     const ktx_file = try tmp.dir.openFile(io, ktx_dest, .{});
     defer ktx_file.close(io);
     const ktx_got = try testing.allocator.alloc(u8, ktx_staged.written().len);
