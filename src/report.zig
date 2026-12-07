@@ -127,6 +127,8 @@ pub fn metrics(source: []const Rgba, decoded: []const Rgba) Metrics {
 /// the encoder's output costs before any container overhead.
 pub fn deflateSize(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     // Count the zlib stream without keeping its compressed bytes.
+    // Give the compressor writable space for its bit buffer and count the
+    // produced bytes as the buffer drains.
     const buffer = try allocator.alloc(u8, 4096);
     defer allocator.free(buffer);
     var out: std.Io.Writer.Discarding = .init(buffer);
@@ -338,7 +340,9 @@ test "the deflate size is smaller than the payload it measures" {
         state = state *% 1664525 +% 1013904223;
         byte.* = @truncate(state >> 24);
     }
-    const noise_size = try deflateSize(testing.allocator, &noise);
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const noise_size = try deflateSize(fixed.allocator(), &noise);
     try testing.expect(noise_size > size);
     try testing.expect(noise_size > noise.len);
 }
