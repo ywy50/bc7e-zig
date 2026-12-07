@@ -287,8 +287,6 @@ pub fn parseHeader(bytes: []const u8) !Header {
     const want_shape = dfdShape(&expected);
     if (!std.mem.eql(u8, &got_shape, &want_shape)) return error.BadFormat;
 
-    if (metadata_end > bytes.len) return error.Truncated;
-
     return .{
         .vk_format = vk_format,
         .width = width,

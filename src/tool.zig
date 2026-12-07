@@ -1083,32 +1083,10 @@ const FileIdentity = struct {
         return a.device == b.device and a.inode == b.inode;
     }
 
-    /// Whether `now` is still the file `expected` identified, checked before
-    /// the rename that publishes a container. Different non-zero inodes mean
-    /// the path was replaced, so the previous file is left in place. An inode
-    /// of 0 is not an identity: FAT and exFAT report 0 for every file, and
-    /// `eql` therefore never matches it. Two zeros on one device stay
-    /// unchanged, so a write on that volume still finishes. A zero beside a
-    /// real inode, or two zeros on different devices, is a replacement.
+    /// Recheck the reopened destination before publishing. FAT and exFAT
+    /// report inode 0, so two zeros on the same device count as unchanged.
     fn unchanged(expected: FileIdentity, now: FileIdentity) bool {
-        if (expected.inode == 0 or now.inode == 0) {
-            return expected.inode == now.inode and expected.device == now.device;
-        }
-        return expected.eql(now);
-    }
-
-    /// Whether `now` is still the file `expected` was read from.
-    /// `eql` is the alias check: inode 0 must not match a different path.
-    /// Reopening the destination is the other question. FAT and exFAT report
-    /// 0 for that same file, and treating the pair as a change refuses the
-    /// rename (`OutputChanged`) after a successful encode.
-    fn identityStill(now: FileIdentity, expected: FileIdentity) bool {
-        // Both reads failed to name a file. The path was opened and then
-        // opened again, so this is that file; `eql` would call it a change
-        // and `publishRegularFile` would refuse to rename the container.
-        // A different device, or one real inode, is a replacement.
-        if (now.inode == 0 and expected.inode == 0) return now.device == expected.device;
-        return eql(now, expected);
+        return expected.device == now.device and expected.inode == now.inode;
     }
 };
 
@@ -3020,20 +2998,11 @@ test "an inode of zero is not a file identity" {
     // still refuses an output that is the picture just read.
     const unknown: FileIdentity = .{ .device = 0, .inode = 0 };
     try testing.expect(!unknown.eql(unknown));
-    // The publish check reopens the path it just created. On a volume that
-    // reports inode 0, both reads are 0 and the file was not replaced.
-    // `eql` answers a different question, and using it here drops the encode.
-    try testing.expect(FileIdentity.identityStill(unknown, unknown));
-    try testing.expect(!FileIdentity.identityStill(unknown, .{ .device = 1, .inode = 0 }));
-    try testing.expect(!FileIdentity.identityStill(.{ .device = 0, .inode = 4 }, unknown));
     const named: FileIdentity = .{ .device = 0, .inode = 5 };
-    try testing.expect(FileIdentity.identityStill(named, named));
-    try testing.expect(!FileIdentity.identityStill(named, .{ .device = 0, .inode = 6 }));
     try testing.expect(named.eql(named));
     try testing.expect(!named.eql(.{ .device = 1, .inode = 5 }));
     try testing.expect(!named.eql(unknown));
-    // The publish check uses the same zero. Two zeros are one unknown file,
-    // not a path that was replaced; a zero next to a real inode was.
+    // Reopening the same destination on FAT or exFAT can yield inode 0 twice.
     try testing.expect(FileIdentity.unchanged(unknown, unknown));
     try testing.expect(FileIdentity.unchanged(named, named));
     try testing.expect(!FileIdentity.unchanged(named, .{ .device = 0, .inode = 6 }));
