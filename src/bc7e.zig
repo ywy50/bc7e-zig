@@ -4503,7 +4503,10 @@ test "linear selector scores match the scalar distance in every texel lane" {
                         }
                     }
 
-                    const cell: CellTexels = .{ .px = texelLanes(pixels[0..count], count) };
+                    const cell: CellTexels = .{
+                        .px = texelLanes(pixels[0..count], count),
+                        .sum_is_exact = sumIsExact(weights, if (has_alpha) 4 else 3),
+                    };
                     var selectors: [16]i32 = undefined;
                     const score = evaluateLanes(8, shape[0], &low, &high, &params, count, &cell, &selectors);
                     // These weights keep the score integral and exactly
@@ -4538,7 +4541,7 @@ test "cell luma and chroma lanes match scalar bits before scoring" {
             }
         }
 
-        var cell: CellTexels = .{ .px = texelLanes(pixels[0..count], count) };
+        var cell: CellTexels = .{ .px = texelLanes(pixels[0..count], count), .sum_is_exact = false };
         if (count <= 8) fillCellChroma(8, &cell) else fillCellChroma(16, &cell);
         const y_lanes: [16]f32 = cell.y;
         const cr_lanes: [16]f32 = cell.cr;
