@@ -1,0 +1,276 @@
+name: release
+
+# Tag-driven releases. Pushing vX.Y.Z:
+#
+#   release  checks the tag is on main and matches build.zig.zon, and creates
+#            a draft GitHub Release whose notes are that version's
+#            CHANGELOG.md section;
+#   build    re-runs the suite on the tagged tree, cross-compiles the five
+#            archives with tools/dist.sh, attests them when the repository is
+#            public, and uploads them with their checksums to the draft;
+#   verify   on a runner of each target's own system, downloads that archive
+#            from the draft and runs tools/verify-archive.sh: checksum,
+#            version, and the reference's block bytes for the fixture;
+#   publish  makes the release public once all five verified.
+#
+# A failure anywhere leaves a draft nobody was told about. GitHub does not
+# offer attestations on a private personal repository, and the release does
+# not depend on one. The procedure is docs/cookbook/releasing.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Two pushes of one tag must not race to publish it.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    # The implicit token is not in the environment for any step that does not
+    # ask for it, and gh reads GH_TOKEN, which each step sets where it needs
+    # the API. Locale and time zone are pinned because the publish step globs
+    # a directory outside the scripts that pin them themselves.
+    env:
+      GITHUB_TOKEN: ""
+      GH_TOKEN: ""
+      LC_ALL: C
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The ancestry check reads main's history, which a clone of one tag
+          # does not carry.
+          fetch-depth: 0
+
+      # A release is cut from main. A tag on a branch that never merged would
+      # publish code no review saw.
+      - name: Check the tag is on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "ERROR: ${GITHUB_REF_NAME} ($GITHUB_SHA) is not on main; tag a commit that main contains" >&2
+            exit 1
+          fi
+          echo "ok: ${GITHUB_REF_NAME} is on main"
+
+      # The version has one home, build.zig.zon, and `bc7enc --version`
+      # reads it at build time. A tag that disagrees fails here instead of
+      # publishing a binary that reports a version nobody tagged.
+      - name: Check the tag matches build.zig.zon
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in v*) ;; *) echo "ERROR: tag '$TAG' does not start with 'v'" >&2; exit 1;; esac
+          SHIPPED="$(sed -n 's/^ *\.version = "\([^"]*\)",.*/\1/p' build.zig.zon | head -1)"
+          if [ -z "$SHIPPED" ]; then
+            echo "ERROR: no .version = \"...\" in build.zig.zon" >&2
+            exit 1
+          fi
+          if [ "$SHIPPED" != "${TAG#v}" ]; then
+            echo "ERROR: tag $TAG but build.zig.zon says $SHIPPED; make them match before tagging" >&2
+            exit 1
+          fi
+          echo "ok: tag $TAG matches build.zig.zon ($SHIPPED)"
+
+      # A published release cannot be replaced, and releases/latest is what
+      # every consumer resolves, so a tag older than the newest release would
+      # either be refused by GitHub or hide the newer one from that endpoint.
+      - name: Check the tag is newer than the newest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          latest="$(gh release list --exclude-drafts --limit 1 --json tagName \
+            -q '.[0].tagName' 2>/dev/null || true)"
+          if [ -z "$latest" ]; then
+            echo "ok: no published release yet"
+            exit 0
+          fi
+          padded() {
+            printf '%s' "${1#v}" |
+              awk -F. '{printf "%09d%09d%09d", $1, $2, $3}'
+          }
+          newer="$(padded "$TAG")"
+          newest="$(padded "$latest")"
+          if [ ! "$newer" \> "$newest" ]; then
+            echo "ERROR: ${TAG} is not newer than ${latest}, the newest published release; \
+          a published release cannot be replaced, so ship a new tag" >&2
+            exit 1
+          fi
+          echo "ok: ${TAG} is newer than ${latest}"
+
+      # The changelog's shape is checked before its section becomes the notes:
+      # the first section is Unreleased, the version matches build.zig.zon and
+      # a patch release adds nothing new.
+      - name: Check the changelog against the version
+        run: zig build changelog-check
+
+      # The notes are this version's own CHANGELOG.md section, so a release
+      # cannot ship without its entry and the notes are never boilerplate.
+      - name: Create the GitHub Release from the changelog section
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          NOTES="$(awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { found = 1; next }
+            found && (/^## / || /^\[[^]]+\]: /) { exit }
+            found { print }
+          ' CHANGELOG.md)"
+          if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+            echo "ERROR: CHANGELOG.md has no ## [$VERSION] section; add one before tagging $TAG" >&2
+            exit 1
+          fi
+          if [ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
+            # A published release is what people downloaded; a tag pushed again
+            # must not replace its binaries.
+            echo "ERROR: release $TAG is already published; cut a new version instead" >&2
+            exit 1
+          elif gh release view "$TAG" --json id -q .id >/dev/null 2>&1; then
+            echo "draft release $TAG already exists; the binaries are re-uploaded below"
+          else
+            gh release create "$TAG" --draft --verify-tag --title "bc7enc ${VERSION}" --notes "$NOTES"
+          fi
+
+  build:
+    needs: release
+    # The implicit token stays out of the environment, and the two variables
+    # that order a directory glob are pinned: these steps list dist/.
+    env:
+      GITHUB_TOKEN: ""
+      GH_TOKEN: ""
+      LC_ALL: C
+      TZ: UTC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      # The attestation, when it runs, is signed with the runner's OIDC
+      # identity and stored through the attestations API.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      # The whole suite, on the tagged tree, in the mode the tests are written
+      # for, under optimisation, and in the mode the binary ships in.
+      - name: Test the tagged tree
+        run: zig build test --summary all
+      - name: Test the tagged tree with optimisation
+        run: zig build test -Doptimize=ReleaseFast --summary all
+      - name: Test the tagged tree in the shipped mode
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+      # The checks that drive the built binaries: they are not part of
+      # `zig build test`, so a release runs them on the tagged tree directly.
+      - name: Build the checks' binaries
+        run: |
+          zig build -Doptimize=ReleaseSafe
+          zig build psnr -Doptimize=ReleaseSafe
+      - name: Check the CLI's error paths and outputs
+        run: tools/cli-checks.sh
+      - name: Check the quality harness's paths
+        run: tools/psnr-checks.sh
+      # Zig cross-compiles all five from this runner. qemu lets the script run
+      # the ARM64 Linux binary; the rest are run by the verify job.
+      - name: Build the five archives
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static zip
+          tools/dist.sh all dist
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+      - name: Upload to the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/checksums.txt dist/sbom.json --clobber
+
+  # Each archive is downloaded and used on its own system before anyone else
+  # can download it: a cross-compiled binary that does not start, or writes
+  # other bytes there, stops the release.
+  verify:
+    needs: build
+    # The implicit token stays out of the environment, and the two variables
+    # that order a directory glob are pinned: these steps list dist/.
+    env:
+      GITHUB_TOKEN: ""
+      GH_TOKEN: ""
+      LC_ALL: C
+      TZ: UTC
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      # A draft's assets are readable only with write access to the contents.
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-linux
+          - os: ubuntu-24.04-arm
+            target: aarch64-linux
+          - os: windows-latest
+            target: x86_64-windows
+          - os: macos-15-intel
+            target: x86_64-macos
+          - os: macos-latest
+            target: aarch64-macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download this system's archive from the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${GITHUB_REF_NAME}" --dir dist --pattern "bc7enc-${{ matrix.target }}.*"
+      - name: Verify the archive
+        shell: bash
+        run: tools/verify-archive.sh "${{ matrix.target }}" dist
+
+  publish:
+    needs: verify
+    # The implicit token stays out of the environment, and the two variables
+    # that order a directory glob are pinned: these steps list dist/.
+    env:
+      GITHUB_TOKEN: ""
+      GH_TOKEN: ""
+      LC_ALL: C
+      TZ: UTC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false

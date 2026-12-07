@@ -1,0 +1,20 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+.scratch/
+dist/
+*.dds
+*.ktx2
+*.bc7
+# The committed BC7 fixtures are .bc7 files; the ignore above is for encoder
+# output beside an input, which never lands under src/.
+!src/**/*.bc7
+vendor/bc7enc_rdo/ispc.exe
+__pycache__/
+# Upstream's CMake build writes its ISPC objects and headers into its own
+# source directory; they are build output, not part of the pinned tree.
+vendor/bc7enc_rdo/*.o
+vendor/bc7enc_rdo/bc7e_ispc*.h
+
+# The original is fetched by tools/fetch-upstream.sh.
+vendor/

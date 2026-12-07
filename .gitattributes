@@ -1,0 +1,20 @@
+# Keep sources and scripts LF. CI checks out on Windows (windows-latest sets
+# core.autocrlf=true), and a CRLF checkout breaks a `#!/bin/sh` shebang and
+# `zig fmt --check`. The release job runs these scripts with sh.
+*.sh text eol=lf
+*.py text eol=lf
+*.zig text eol=lf
+*.zon text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+
+# Fixtures are byte-exact. A text conversion would change them. Some .bc7 and
+# .rgba files have no NUL in the first 8 KiB, so Git's text heuristic would
+# rewrite 0x0D and 0x0A inside them.
+*.bin binary
+*.png binary
+*.rgba binary
+*.dds binary
+*.ktx2 binary
+*.bc7 binary

@@ -1,0 +1,47 @@
+bc7enc (Zig) is a port of bc7enc_rdo
+====================================
+
+This repository is a port to Zig of https://github.com/richgel999/bc7enc_rdo,
+copyright Richard Geldreich, Jr. (MIT licence or public domain, at your
+choice), plus bc7e.ispc, copyright Binomial LLC (Apache License 2.0).
+
+Upstream pin: commit b9438627eef73a1157e84201b6fa6eb2ffd6d9f0
+(2026-07-30). The untouched upstream tree this port is written and measured
+against lives at vendor/bc7enc_rdo/ and must not be edited: the development
+repository vendors it, and a tree exported without it fetches it there with
+tools/fetch-upstream.sh. Its licence file is also kept as
+LICENSES/bc7enc_rdo.txt.
+
+Per-file provenance and licence
+-------------------------------
+
+Zig files derived from bc7e.ispc carry the Apache License 2.0 and a header
+naming the upstream file. A copy of the licence is in
+LICENSES/Apache-2.0.txt.
+
+Zig files derived from bc7enc.cpp, rgbcx.cpp, rgbcx.h, ert.cpp,
+rdo_bc_encoder.cpp, bc7decomp.cpp, bc7decomp_ref.cpp, test.cpp, utils.cpp or
+dds_defs.h carry the MIT licence or public domain, at the user's choice, and a
+header naming the upstream file. Copies are in LICENSES/MIT.txt and
+LICENSES/Unlicense.txt.
+
+New Zig code (the tool, the PNG reader, the containers, the build and test
+harness) is MIT, copyright 2026 bc7e-zig contributors. See LICENSE.
+
+The vendored tree keeps its own LICENSE file. lodepng and miniz are third-party
+libraries and are not ported; they are present only so the upstream reference
+tool can be built for comparison.
+
+Attribution
+-----------
+
+- bc7e.ispc: Copyright (C) 2018-2021 Binomial LLC, Apache License 2.0.
+  The scalar port in this repository follows its algorithms, tables and
+  block-selection behaviour.
+- The rest of bc7enc_rdo: Copyright (c) 2020-2021 Richard Geldreich, Jr.,
+  MIT licence or public domain. Thanks are owed to him and to the
+  contributors named in the upstream history, including Aras Pranckevicius
+  for the bc7e determinism fix.
+- The BC7 format and its tables: Microsoft, "Texture Block Compression in
+  Direct3D 11"; the Khronos Data Format Specification, sections S3TC, RGTC
+  and BPTC.
