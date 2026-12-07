@@ -33,15 +33,15 @@ pub const Metrics = struct {
     count: usize,
 };
 
-/// The channels a format's decode actually carries. BC4 stores one and BC5
-/// two; BC1's punch-through alpha is still a decoded channel. Comparing a
-/// channel the format does not store against the source measures the decoded
-/// zeros, not the encoder, so the report says `-` for it.
+/// The stored channels a format can report. BC4 stores one, BC5 stores two,
+/// and only the punch-through BC1 variant carries alpha. The report marks
+/// missing channels with `-`.
 pub fn carriedChannels(format: Format) [4]bool {
     return switch (format) {
         .bc4 => .{ true, false, false, false },
         .bc5 => .{ true, true, false, false },
-        .bc1, .bc1_rgba, .bc3, .bc7 => .{ true, true, true, true },
+        .bc1 => .{ true, true, true, false },
+        .bc1_rgba, .bc3, .bc7 => .{ true, true, true, true },
     };
 }
 
@@ -173,8 +173,7 @@ pub fn write(
     /// original counts the padding of a picture whose edge blocks are partial.
     padded_texels: usize,
     format_name: []const u8,
-    /// The channels `format` decodes. A row for a channel it does not carry
-    /// prints `-`: the number would measure the source against decoded zeros.
+    /// The channels the format stores. A row for a missing channel prints `-`.
     carried: [4]bool,
     levels: usize,
     threads: usize,

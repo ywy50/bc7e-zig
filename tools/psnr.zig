@@ -671,7 +671,7 @@ test "a legacy DDS does not score padding as a level past the chain" {
     try testing.expectError(error.LevelOutOfRange, payloadAtLevel(&file, .bc1, 1, 1, 4));
 }
 
-test "a level walk refuses dimensions the size arithmetic cannot hold" {
+test "a level walk refuses invalid base dimensions" {
     const allocator = testing.allocator;
     var l0: [64]u8 = @splat(0);
     var l1: [16]u8 = @splat(0);
@@ -697,6 +697,13 @@ test "a level walk refuses dimensions the size arithmetic cannot hold" {
     std.mem.writeInt(u32, legacy[76..80], 32, .little);
     @memcpy(legacy[84..88], "DXT1");
     try testing.expectError(error.Unsupported, payloadAtLevel(&legacy, .bc1, 4, 4, 1));
+
+    std.mem.writeInt(u32, legacy[12..16], 8, .little);
+    std.mem.writeInt(u32, legacy[16..20], 0, .little);
+    try testing.expectError(error.BadDimensions, payloadAtLevel(&legacy, .bc1, 1, 4, 1));
+    std.mem.writeInt(u32, legacy[12..16], 0, .little);
+    std.mem.writeInt(u32, legacy[16..20], 8, .little);
+    try testing.expectError(error.BadDimensions, payloadAtLevel(&legacy, .bc1, 4, 1, 1));
 }
 
 test "mutated containers are read or refused, never trap" {

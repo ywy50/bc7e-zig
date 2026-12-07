@@ -2323,11 +2323,12 @@ pub fn run(init: std.process.Init) !void {
             .bc5 => "bc5",
             .bc7 => "bc7",
         };
+        const carried = report.carriedChannels(container_format);
 
         if (std.mem.eql(u8, report_path, "-")) {
             var report_buffer: [4096]u8 = undefined;
             var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &report_buffer);
-            report.write(&stdout_writer.interface, options.input, level.width, level.height, paddedTexels(level), format_name, report.carriedChannels(options.pixel_format), levels.len, report_threads, block_list[0].len, deflate_bytes, metrics, modes) catch |err| {
+            report.write(&stdout_writer.interface, options.input, level.width, level.height, paddedTexels(level), format_name, carried, levels.len, report_threads, block_list[0].len, deflate_bytes, metrics, modes) catch |err| {
                 failWrite(init.io, "stdout", err);
             };
             stdout_writer.interface.flush() catch |err| failWrite(init.io, "stdout", err);
@@ -2340,7 +2341,7 @@ pub fn run(init: std.process.Init) !void {
                 level.height,
                 paddedTexels(level),
                 format_name,
-                report.carriedChannels(options.pixel_format),
+                carried,
                 levels.len,
                 report_threads,
                 block_list[0].len,

@@ -66,23 +66,25 @@ bc7enc report
   largest absolute difference, the root mean squared error, and
   `10*log10(255^2 / mse)`, where a zero MSE prints `inf`. `rgb` pools the three
   colour channels' squared error into one MSE, and `rgba` pools all four, which
-  is how the original's RGB and RGBA lines differ. The alpha channel of an
-  opaque picture therefore reads `inf`.
+  is how the original's RGB and RGBA lines differ. When measured, an exact
+  alpha channel reads `inf`.
 - **A channel the format does not carry prints `-`**, as does any pooled row
-  that includes a missing channel. BC4 reports `r` and BC5 reports `r` and
-  `g`. Both show dashes for `b`, `a`, `rgb` and `rgba`. BC4 also shows a
-  dash for `g`. These labels name the decoded channels. The report compares
-  them with the source channels selected by `--bc4-channel` or
-  `--bc5-channels`, in order. The original computes the missing rows against
-  decoded zeros, which can produce single-digit PSNR even on a fine encode.
-  The `psnr` tool rejects comparisons for missing channels, including
-  `--format bc4 --channel g`.
+  that includes a missing channel. BC1 RGB shows dashes for `a` and `rgba`.
+  BC1 with punch-through alpha reports all four channels. BC4 reports `r`
+  and BC5 reports `r` and `g`. Both show dashes for `b`, `a`, `rgb` and
+  `rgba`. BC4 also shows a dash for `g`. These labels name the decoded
+  channels. The report compares them with the source channels selected by
+  `--bc4-channel` or `--bc5-channels`, in order. The original compares
+  missing BC4 and BC5 channels against decoded zeros, which can produce
+  single-digit PSNR even on a fine encode.
+  The `psnr` tool rejects comparisons for missing BC4 and BC5 channels,
+  including `--format bc4 --channel g`.
 - **`psnr per bit`** is the original's derived figure, `psnr / bits_per_texel *
   10000`, quoted for the pooled RGB and RGBA figures against the rate above. It
   is quality against rate rather than either alone, which is why a picture that
   compresses very well reports a large number. A format with a channel subset
-  gets one figure instead, labelled with the channels it covers — `r` for BC4
-  and `rg` for BC5 — pooled over those channels alone.
+  gets one pooled figure labelled with the channels it covers. The labels are
+  `rgb` for BC1 RGB, `r` for BC4 and `rg` for BC5.
 - **The histogram** is BC7 only, and counts the mode of every block by the
   lowest set bit of its first byte. Other formats omit the line, because they
   have no mode field.

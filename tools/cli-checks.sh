@@ -265,8 +265,7 @@ if ! grep -q "psnr" "$work/report.txt"; then
     echo "FAIL report-file: the report has no psnr line"
     fail=$((fail + 1))
 fi
-# A format that carries fewer channels reports only the ones it carries: a
-# row for a channel it lacks would compare the source with decoded zeros.
+# Report numbers only for channels stored by the format.
 row_is() {
     # row_is FILE ROW -|number
     if [ "$3" = "-" ]; then
@@ -275,7 +274,7 @@ row_is() {
         awk -v row="$2" '$1 == row && $2 != "-" { found = 1 } END { exit !found }' "$1"
     fi
 }
-for spec in "bc4:g:-" "bc4:rgb:-" "bc4:r:number" "bc5:g:number" "bc5:b:-" "bc7:g:number"; do
+for spec in "bc1:a:-" "bc1:rgba:-" "bc4:g:-" "bc4:rgb:-" "bc4:r:number" "bc5:g:number" "bc5:b:-" "bc7:g:number"; do
     fmt=${spec%%:*}
     rest=${spec#*:}
     row=${rest%%:*}
@@ -287,6 +286,8 @@ for spec in "bc4:g:-" "bc4:rgb:-" "bc4:r:number" "bc5:g:number" "bc5:b:-" "bc7:g
         fail=$((fail + 1))
     fi
 done
+check report-bc1-punch-through-alpha 0 stdout '^  a  *[0-9]' --pixel-format bc1 --bc1-3color \
+    "$png" -o "$work/channels-bc1-alpha.dds" --report -
 
 if ! grep -q "bc7 modes" "$work/report.txt"; then
     echo "FAIL report-file: a BC7 run's report has no mode histogram"
