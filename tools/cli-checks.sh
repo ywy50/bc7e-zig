@@ -331,8 +331,8 @@ if ! awk -F, '
     echo "FAIL sweep-averages: expected fifteen numeric rows with two pictures and matching averages"
     fail=$((fail + 1))
 fi
-# A mask applied to a format that stores no alpha changes nothing, so the run
-# says so instead of only printing that it covered the region.
+# BC4 reads red by default, so this mask leaves the encoded channel alone.
+# The tool warns in addition to reporting the area that the mask covered.
 check alpha-inert-bc4 0 stderr "no effect on bc4" --pixel-format bc4 \
     --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert1.dds"
 check alpha-carried-bc7 0 stdout "level(s)" --pixel-format bc7 \

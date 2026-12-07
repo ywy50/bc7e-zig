@@ -152,12 +152,12 @@ A picture name with a comma, quote, or line break is quoted. Quotes inside
 the name are doubled, and ASCII control bytes are written as `\xNN` escapes.
 
 `avg_rate` and `avg_psnr` are the means across the listing; each picture then
-has its own rate and PSNR. The rate is the deflate bits per texel of the
-payload. The PSNR pools RGB or the channels the format carries if it has
-fewer than three, using the report's source-channel selection. A sweep is
-comparable with this tool's reports and with another sweep. The original uses
-miniz for its rate. The CSV goes to `--report FILE`, or to stdout when that
-is absent or `-`.
+has its own rate and PSNR. The rate is the deflate bits per padded texel of
+the payload, as in the report. The PSNR pools RGB or the channels the format
+carries if it has fewer than three, using the report's source-channel
+selection. A sweep is comparable with this tool's reports and with another
+sweep. The original uses miniz for its rate. The CSV goes to `--report FILE`,
+or to stdout when that is absent or `-`.
 
 A sweep writes no container and takes no positional input: `--sweep` with an
 input is `SweepTakesNoInput`, with `--unpack` or `-o` is
@@ -171,18 +171,21 @@ do to a single run.
 
 ## The per-run row
 
-`--csv FILE` is the original's `-vFILE`: it appends one line per successful run,
-`lambda,rate,psnr`, six decimals, with the same rate and the same pooled figure
+`--csv FILE` is the original's `-vFILE`: it appends one `lambda,rate,psnr`
+line with six decimals, using the same rate and pooled figure
 the sweep quotes — the colour channels when the format carries them, its own
-channels otherwise. `--csv -` sends the row to stdout. The
+channels otherwise. `--csv -` sends the row to stdout, where it is the whole
+output unless `--report -` follows it with the report. The
 [CLI contract](cli.md#calling-it) defines the order when a report also goes
 to stdout. For a file, the tool reads the size and appends the row at that
 offset under an exclusive lock. Concurrent runs that both observed size N
 would otherwise write at N and lose one row.
 A filesystem that reports `FileLocksUnsupported` still gets the row, with a
 warning that concurrent runs sharing it may lose one. Rows from many runs
-accumulate into one log. A CSV path that aliases the input, alpha mask,
-container or unpacked PNG is refused. The input and container
+accumulate into one log. The row is written after the container and any
+unpacked PNG, and before the report. It remains in the log if the report write
+fails. A CSV path that aliases the input, alpha mask, container or unpacked PNG
+is refused. The input and container
 collisions are reported as `CsvIsInput` and `CsvIsOutput`, respectively.
 When `--csv` and `--report` name the same file, the run exits 2 with
 `ReportIsCsv`.

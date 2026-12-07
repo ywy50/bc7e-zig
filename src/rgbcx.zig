@@ -570,7 +570,9 @@ fn computeSelectorFactors3(h: [3]u8, out: *[3]f32) void {
 
 /// Load the tables, compute the single-colour match tables and selector
 /// factors. Idempotent for one mode; calling it with a different mode rebuilds
-/// the match tables, as upstream allows.
+/// the match tables, as upstream allows. Select the approximation before
+/// starting BC1 or BC3 workers. They read the tables without acquiring the
+/// initialisation lock, so changing the mode while they encode is a data race.
 pub fn init(mode: Bc1Approx) void {
     while (!g_init_mutex.tryLock()) std.atomic.spinLoopHint();
     defer g_init_mutex.unlock();

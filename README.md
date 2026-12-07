@@ -11,8 +11,8 @@
 A Zig port of [bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo) that
 compresses PNG pictures into BC7, BC1, BC3, BC4 and BC5 textures, and writes
 them as DDS or KTX2. It carries the original's two BC7 encoders, its four other
-block encoders, the RDO pass that trades quality for a smaller compressed file,
-and decoders for every format it writes.
+block encoders, an RDO pass that trades quality for better compression of the
+block data under deflate or zstd, and decoders for every format it writes.
 
 ## Quick start
 
@@ -117,7 +117,8 @@ Generate a full mip chain for an sRGB texture with a faster preset:
 zig-out/bin/bc7enc --preset fast --mips --srgb texture.png -o texture.dds
 ```
 
-Optimise the blocks for a smaller compressed file:
+Optimise the blocks for further compression. The DDS still stores the same
+number of bytes per block.
 
 ```bash
 zig-out/bin/bc7enc --rdo-lambda 1.0 texture.png -o texture.dds
@@ -164,19 +165,21 @@ BC1 and BC3, whose colour half uses it.
 |---|---|---|
 | `--format dds\|ktx2` | container; a `.ktx2` output name selects KTX2 too | |
 | `--mips` | generate a full mip chain down to 1x1 | |
-| `--srgb` | the picture is sRGB: mips average in linear light and the container declares it | |
+| `--srgb` | average mips in linear light and declare sRGB for formats with that variant | |
 | `--flip-y` | reverse the rows before encoding, for bottom-up images | `-y` |
 | `--alpha-from FILE` | take the source's alpha from FILE's green channel, pasted top-left over the shared area | `-a` |
 | `--threads N` | workers; 0 means one per CPU, and parallel RDO can change the output when the count changes | |
 | `--unpack FILE`, `--unpack-level N` | write a decoded level as an RGBA PNG | |
 | `-o FILE` | output path; the default is beside the source | |
 
-A mask applied to a format that stores no alpha — BC4, BC5, or BC1 without its
-punch-through flags — changes nothing, and the tool says so. An option named for
-one format or encoder is inert for the others rather than an error, which is
-upstream's behaviour: `--bc4-channel` does not move BC5's channels, and
-`--scalar-mode6-only` does not touch a bc7e encode. `tools/cli-checks.sh` pins
-each of those pairs by comparing the bytes.
+BC4 and BC5 use the mask when a selected source channel is 3 (alpha).
+The tool warns if BC4 or BC5 reads only other channels, or if BC1 is used
+without its punch-through flags.
+
+An option named for one format or encoder is inert for the others rather
+than an error, which is upstream's behaviour. `--bc4-channel` does not move
+BC5's channels, and `--scalar-mode6-only` does not touch a bc7e encode.
+`tools/cli-checks.sh` pins each of those pairs by comparing the bytes.
 
 ### RDO and measurement
 
@@ -220,7 +223,7 @@ zig build fmt
 zig build docs-check
 ```
 
-A test can be narrowed by name:
+Filter tests by name. The standalone decoder smoke test still runs:
 
 ```bash
 zig build test -Dtest-filter=name

@@ -162,8 +162,8 @@ pub fn carriedName(carried: [4]bool) []const u8 {
     return "-";
 }
 
-/// Write the report. Lines are laid out as columns and kept inside 80 columns,
-/// so the file reads in a terminal as well as in an editor.
+/// Write the human-readable report with aligned metric columns. The input
+/// path occupies the rest of its line and can extend beyond the table width.
 pub fn write(
     writer: *std.Io.Writer,
     name: []const u8,
@@ -245,11 +245,10 @@ pub fn write(
     }
 }
 
-/// Copy `text`, with each CR or LF replaced by U+FFFD.
+/// Copy `text`, replacing each ASCII control byte with U+FFFD.
 ///
-/// Those two bytes are the report's record separators and are also legal in a
-/// POSIX path. Replacing them keeps `input` on one line. The substitute is one
-/// Unicode scalar, so a multibyte character elsewhere in the name is not split.
+/// Replacing those bytes keeps `input` on one line and keeps ASCII terminal
+/// controls out of the report. Multibyte UTF-8 characters are copied intact.
 fn writeSingleLine(writer: *std.Io.Writer, text: []const u8) !void {
     var start: usize = 0;
     for (text, 0..) |byte, index| {

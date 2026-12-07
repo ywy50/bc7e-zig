@@ -117,10 +117,10 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
-    // Filters are applied when the test binary is compiled. The runner rejects
-    // a runtime `--test-filter`, and an empty list runs the whole suite. The
-    // same list goes to every test binary, so a name that lives in only one of
-    // them still succeeds: the others report zero tests.
+    // Filters are applied at compile time because the runner rejects a runtime
+    // `--test-filter`. The standalone decoder smoke test runs unfiltered.
+    // Each other test binary receives the same list and can run zero tests
+    // when no names match.
     const test_filters = b.option(
         []const []const u8,
         "test-filter",
@@ -169,13 +169,13 @@ pub fn build(b: *std.Build) void {
     // development tool, not the command-line encoder, so it is not installed
     // by the default step. `tools/` is outside the package's file whitelist in
     // `build.zig.zon`, so every target rooted there is registered only when the
-    // directory is present: a tree built from the published package runs 140
-    // tests, and a checkout runs the harness's nine as well. The probe looks
-    // beside build.zig. Zig finds that file in a parent and does not change
-    // directory, so a cwd probe would miss `tools/` and drop these steps. It
-    // is not a configure dependency, because Zig 0.17 fails to configure a
-    // missing path; the only consequence is that a package tree which later
-    // gains `tools/` keeps its cached configuration until `build.zig` changes.
+    // directory is present. A checkout also runs the PSNR, docs checker and
+    // changelog checker tests. The probe looks beside build.zig. Zig finds
+    // that file in a parent without changing directory, so a cwd probe would
+    // miss `tools/` and drop these steps. The probe cannot be a configure
+    // dependency because Zig 0.17 fails to configure a missing path. A package
+    // tree that gains `tools/` keeps its cached configuration until `build.zig`
+    // changes.
     // `tools/package-check.sh` runs the whitelisted tree for real.
     const have_tools = if (b.root.root_dir.handle.access(b.graph.io, "tools", .{})) |_| true else |_| false;
     // Include checkout-only tools in CI's Zig source checks when present.

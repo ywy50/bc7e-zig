@@ -343,11 +343,9 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     var have_trns = false;
     var palette: [256][3]u8 = undefined;
     var palette_len: usize = 0;
-    // Concatenated IDAT bytes, the tRNS copy and the scanline buffers are
-    // discarded with this arena. The caller's allocator only receives the
-    // pixels: a process arena cannot free the inflated image once those
-    // pixels are its newest allocation, and would keep a second copy of it
-    // for the rest of the run.
+    // Keep the IDAT concatenation, tRNS copy and scanline buffers in scratch
+    // storage so they can all be released before returning the pixels, even
+    // when the caller uses an arena.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const temp = scratch.allocator();
@@ -1019,8 +1017,8 @@ test "compressing into a fixed buffer reports an allocator failure as OutOfMemor
 
 test "an allocation failure while decoding is returned, not leaked" {
     const Harness = struct {
-        // The interlaced fixture allocates per pass, so more than one index is
-        // exercised.
+        // The failing allocator supplies the returned RGBA buffer. Scanline
+        // storage is shared across Adam7 passes and uses the scratch arena.
         fn run(allocator: std.mem.Allocator) !void {
             const decoded = try decode(allocator, @embedFile("png/fixtures/rgba16_interlaced_5x3.png"));
             defer allocator.free(decoded.pixels);

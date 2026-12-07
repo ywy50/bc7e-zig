@@ -164,17 +164,12 @@ Reinitialising with a different mode while another thread encodes is a data
 race; the mutex only serialises the reinitialisers, not the readers. This
 matches upstream's global-state model and is the caller's responsibility.
 
-The BC1, BC3, BC4 and BC5 encoders call `init(.ideal)` themselves when no
-initialisation has happened yet, so a caller who forgets gets ideal tables
-rather than the zeroed tables upstream would read — upstream only asserts that
-`init` ran, and its tables are zero in a release build, which is not a byte
-sequence worth reproducing. This is a deliberate difference, and it only
-applies before the first `init`: after any explicit `init(mode)` the tables
-stay at that mode. A caller who wants another approximation (NVIDIA, AMD,
-ideal_round4) or a specific table build still calls `init` first, and must do
-so before starting workers. The automatic path is not a licence to skip that:
-two threads that both find the tables uninitialised can each build the ideal
-set, and an `init` racing them is the data race the paragraph above excludes.
+BC1, BC3 and `encodeBc5Basic` initialise the tables with `.ideal` on first
+use when no explicit initialisation has happened. An explicit `init(mode)`
+before the workers start selects the approximation for BC1 and BC3. Basic
+BC5 enters the same initialisation path, but its blocks are two BC4 encodes
+and do not depend on the approximation. BC4 and the other BC5 entry points
+can run without initialising the tables.
 
 
 ## Errors
@@ -194,14 +189,12 @@ block uninitialised in both cases (its `opt_results` is never filled), so there
 is no upstream byte sequence to match; encoding it as mode 6 keeps the call
 total and matches what the scalar encoder's contract already promised.
 
-The allocation row is tested rather than asserted: `ert.applyLevel` on a level
-at the threading threshold, `bc7e.compressBlocksThreaded`,
-`image.generateMips`, `png.decode` and `png.encode` each run once per allocation
-with that allocation failing (`std.testing.checkAllAllocationFailures`, which
-fails the test if the call never fails or leaks). The PNG writer reports its
-failure through the writer it was given, so an allocation failure there arrives
-as `error.WriteFailed` rather than `error.OutOfMemory` — its own case accepts
-either and checks the free.
+Allocation-failure tests inject failures through the allocator passed to
+`ert.applyLevel`, `bc7e.compressBlocksThreaded`, `image.generateMips` and
+`png.decode`. For the decoder, this is the returned pixel buffer. Its
+temporary buffers use a separate arena. The `png.encode` tests distinguish
+an allocation failure while compressing (`error.OutOfMemory`) from a failure
+while writing the result to the caller's writer (`error.WriteFailed`).
 
 ## Stability
 

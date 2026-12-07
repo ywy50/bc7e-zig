@@ -36,7 +36,8 @@ them; the tests and `tools/compare-png.sh` decide which.
   type: two bytes for grey, six for RGB, one to `PLTE`'s entry count for
   indexed, and none at all for the alpha-bearing types. For grey and RGB the
   key must be inside the bit depth's range.
-- One or more `IDAT` chunks, consecutive.
+- One or more consecutive `IDAT` chunks forming one zlib stream without a
+  preset dictionary.
 - `IEND` last, empty, with no bytes after it.
 
 ## Chunks and names
