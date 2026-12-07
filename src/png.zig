@@ -212,6 +212,16 @@ fn decodePass(
     const prior = prev[0..rb];
     @memset(prior, 0);
 
+    const transparent_color: ?[3]u16 = switch (color_type) {
+        .grey => if (trns.len >= 2) .{ std.mem.readInt(u16, trns[0..2], .big), 0, 0 } else null,
+        .rgb => if (trns.len >= 6) .{
+            std.mem.readInt(u16, trns[0..2], .big),
+            std.mem.readInt(u16, trns[2..4], .big),
+            std.mem.readInt(u16, trns[4..6], .big),
+        } else null,
+        else => null,
+    };
+
     var j: usize = 0;
     while (j < height) : (j += 1) {
         const need = 1 + rb;
@@ -227,7 +237,7 @@ fn decodePass(
         for (0..width) |x| {
             const px = pass.x0 + x * pass.dx;
             const py = pass.y0 + j * pass.dy;
-            pixels[py * out_width + px] = try decodePixel(row, x, color_type, depth, palette, palette_len, trns);
+            pixels[py * out_width + px] = try decodePixel(row, x, color_type, depth, palette, palette_len, trns, transparent_color);
         }
         @memcpy(prior, row);
     }
@@ -241,15 +251,15 @@ fn decodePixel(
     palette: []const [3]u8,
     palette_len: usize,
     trns: []const u8,
+    transparent_color: ?[3]u16,
 ) !Rgba8 {
     switch (color_type) {
         .grey => {
             const raw = sampleAt(row, x, depth);
             const g = scaleSample(raw, depth);
             var alpha: u8 = 255;
-            if (trns.len >= 2) {
-                const key = std.mem.readInt(u16, trns[0..2], .big);
-                if (raw == key) alpha = 0;
+            if (transparent_color) |key| {
+                if (raw == key[0]) alpha = 0;
             }
             return .{ g, g, g, alpha };
         },
@@ -258,11 +268,8 @@ fn decodePixel(
             const raw_g = sampleAt(row, x * 3 + 1, depth);
             const raw_b = sampleAt(row, x * 3 + 2, depth);
             var alpha: u8 = 255;
-            if (trns.len >= 6) {
-                const kr = std.mem.readInt(u16, trns[0..2], .big);
-                const kg = std.mem.readInt(u16, trns[2..4], .big);
-                const kb = std.mem.readInt(u16, trns[4..6], .big);
-                if (raw_r == kr and raw_g == kg and raw_b == kb) alpha = 0;
+            if (transparent_color) |key| {
+                if (raw_r == key[0] and raw_g == key[1] and raw_b == key[2]) alpha = 0;
             }
             return .{
                 scaleSample(raw_r, depth),

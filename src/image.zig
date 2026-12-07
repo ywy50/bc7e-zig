@@ -292,16 +292,16 @@ const MipRows = struct {
     space: ColorSpace,
 
     fn run(job: *const MipRows, y0_row: usize, y1_row: usize) void {
+        // Area resampling: the last bin of an odd dimension gets the
+        // extra source row/column instead of discarding it. The bin
+        // edge is `index * span / bins`; that product does not fit in
+        // `usize` once an axis passes 2^32, which a one-row image can.
         for (y0_row..y1_row) |y| {
+            const y0 = mulDiv(y, job.prev.height, job.nh);
+            const y1 = @max(y0 + 1, mulDiv(y + 1, job.prev.height, job.nh));
             for (0..job.nw) |x| {
-                // Area resampling: the last bin of an odd dimension gets the
-                // extra source row/column instead of discarding it. The bin
-                // edge is `index * span / bins`; that product does not fit in
-                // `usize` once an axis passes 2^32, which a one-row image can.
                 const x0 = mulDiv(x, job.prev.width, job.nw);
                 const x1 = @max(x0 + 1, mulDiv(x + 1, job.prev.width, job.nw));
-                const y0 = mulDiv(y, job.prev.height, job.nh);
-                const y1 = @max(y0 + 1, mulDiv(y + 1, job.prev.height, job.nh));
                 job.pixels[y * job.nw + x] = averageRegion(job.prev, x0, y0, x1, y1, job.space);
             }
         }
@@ -735,6 +735,17 @@ test "a mip chain is the same at every thread count" {
     for ([_]ColorSpace{ .srgb, .linear }) |space| {
         const one = try generateMips(std.testing.allocator, source, space);
         defer one.deinit();
+        // Reference traversal calculates both bounds for each output texel.
+        for (0..first_h) |y| {
+            for (0..first_w) |x| {
+                const x0 = mulDiv(x, w, first_w);
+                const x1 = @max(x0 + 1, mulDiv(x + 1, w, first_w));
+                const y0 = mulDiv(y, h, first_h);
+                const y1 = @max(y0 + 1, mulDiv(y + 1, h, first_h));
+                const expected = averageRegion(source, x0, y0, x1, y1, space);
+                try std.testing.expectEqual(expected, one.levels[1].at(x, y));
+            }
+        }
         for ([_]usize{ 0, 2, 5, 1000 }) |threads| {
             // A requested count above one has to split the first level.
             // `0` follows the CPU count and may be a single worker.
