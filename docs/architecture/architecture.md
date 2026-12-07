@@ -58,11 +58,9 @@ RGBA8 texels ──► per-block extract ──► bc7e.compressBlock ──► 
 
 `bc7e` is per-block pure: a block's output depends only on its 16 texels and
 the parameters, never on neighbouring blocks. Inside a block its texel loops
-are 16-lane vectors, and on x86-64 `build.zig` links the file compiled for two
-more feature levels and the first call picks one
-([decision 0008](../decisions/0008-bc7e-kernels.md)); none of that reaches the
-bytes. That is what makes block-parallel
-encoding safe and what the exactness test relies on. The RDO pass is the
+are 16-lane vectors. The kernel selection in
+[decision 0008](../decisions/0008-bc7e-kernels.md) preserves the output bytes.
+Block independence makes parallel encoding safe. The RDO pass is the
 exception: it deliberately looks at neighbouring blocks to find matches, and it
 runs after all blocks are encoded.
 

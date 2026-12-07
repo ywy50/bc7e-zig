@@ -67,7 +67,9 @@ bc7enc report
   is how the original's RGB and RGBA lines differ. The alpha channel of an
   opaque picture therefore reads `inf`.
 - **A channel the format does not carry prints `-`**, and so does a pooled row
-  that would include one. BC4 carries red and BC5 carries red and green.
+  that would include one. BC4 reports `r` and uses dashes for `g`, `b`, `a`,
+  `rgb` and `rgba`. BC5 reports `r` and `g` and uses dashes for `b`, `a`, `rgb`
+  and `rgba`.
   These labels name the decoded channels. The report compares them with the
   source channels selected by `--bc4-channel` or `--bc5-channels`, in order.
   The original prints uncarried rows computed against decoded zeros, which is
@@ -176,9 +178,9 @@ exclusive lock, because two batch runs that both observed size N would both
 write at N and one row would be lost; a filesystem that reports
 `FileLocksUnsupported` still gets the row, with a warning that concurrent runs
 sharing it may lose one. A run adds a row rather than rewriting the file, and
-rows from many runs accumulate into one log. A path that names the input or the
-container is refused (`CsvIsInput`, `CsvIsOutput`); appending to the report file
-is allowed and will interleave two formats, so give the log its own name.
+rows from many runs accumulate into one log. A path that names the input or
+container is refused (`CsvIsInput`, `CsvIsOutput`). If `--csv` and `--report`
+name the same file, the run exits 2 with `ReportIsCsv`.
 
 On a 5x4 BC1-or-BC7 picture the original's row and this tool's agree on the
 lambda and the PSNR and differ only in the rate, by the ratio of miniz's deflate
@@ -192,12 +194,12 @@ to this port's: `1.000000,9.250000,21.576538` against
   truncation, its filesystem identity compared against every file the run has
   opened (input, alpha mask, and the earlier outputs), and refused by name:
   `ReportIsAlpha`, `CsvIsUnpack`, `ReportIsCsv`, `SweepIsListing`,
-  `SweepIsImage`, `SweepIsMask`. Path spelling, symbolic links, hard links and
-  aliased parent directories are all covered, because the comparison is on the
-  handles. All of the measurement writers are opened and checked *before*
-  anything is written, so a refused run leaves every existing file byte-identical
-  and writes no content; it may leave an empty file where a named output did
-  not exist.
+  `SweepIsImage`, `SweepIsMask`. The open handles identify symbolic links,
+  hard links and aliased parent directories when the filesystem provides
+  usable inodes. For an inode of 0, see the resolved-path fallback in the
+  [library contract](library.md#support-modules). The tool checks all output
+  files before writing to any of them. An alias refusal preserves existing
+  file contents and may leave an empty file at a new output path.
 - The sweep takes the same care: its listing and every picture and mask it reads
   are compared against the CSV it writes, which is created without truncation
   and emptied only after the check passes.
@@ -208,9 +210,6 @@ to this port's: `1.000000,9.250000,21.576538` against
 - The report is written after the container (and the unpacked PNG, if asked
   for), so a report that fails to write never leaves a container that was not
   written; the run exits 5 naming the report path.
-- A sweep writes no container and takes no positional input: `--sweep` with an
-  input is `SweepTakesNoInput`, and with `--unpack` is
-  `SweepWritesNoContainer`.
 - `zig build test` covers the arithmetic against worked values — a known error
   and its PSNR, identical images measuring `inf`, the pooled RGB figure — the
   histogram's counts, and the deflate figure being smaller than its input.

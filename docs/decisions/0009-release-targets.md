@@ -28,7 +28,8 @@ binary built?
 
 ## Decision
 
-Option 3.
+Option 3 replaces the two-target plan in [decision 0001](0001-packaging-confidence.md).
+Linux and macOS use `.tar.gz` archives, and Windows uses a `.zip` archive.
 
 ## Reasons
 
@@ -41,9 +42,9 @@ committed fixture through `tools/verify-archive.sh`.
 
 Cross-compiling leaves one gap — a binary nobody ran on its own system — and
 the workflow is written to close it: the release stays a draft until the
-`verify` job has run each archive where it will be used. That job has not
-run. No macOS binary has been executed
-([verification](../reports/2026-11-17-verification.md)).
+`verify` job has run each archive where it will be used. The
+[November 2026 verification report](../reports/2026-11-17-verification.md)
+lists the targets exercised before the first release.
 
 Windows needs no installer and macOS no bundle for a command-line tool; the
 archive is the binary and its licences. Windows on ARM64 and the BSDs are left

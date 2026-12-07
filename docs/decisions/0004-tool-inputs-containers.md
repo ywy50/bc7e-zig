@@ -58,9 +58,12 @@ Mips:
   match its dimensions as `LengthMismatch`; the PNG reader never produces
   either.
 
-The tool takes `--srgb` to declare the input sRGB and to write the `_SRGB`
-DXGI/Vulkan format. Without it the image is treated as linear data and no
-transfer function is applied anywhere, including mip averaging.
+The tool takes `--srgb` to declare the input sRGB and to select the sRGB
+DXGI/Vulkan format when one exists. BC4 and BC5 keep their linear format
+declarations and still use linear-light mip averaging with `--srgb`.
+Without the flag the tool treats the input as linear data and averages the
+stored samples. The format mappings are in the
+[container contract](../contracts/containers.md).
 
 `--alpha-from FILE` is a second read of the same PNG reader, and it exists
 because upstream's tool has `-a`: the mask's green channel becomes the source's

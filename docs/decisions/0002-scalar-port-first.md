@@ -29,10 +29,13 @@ make the port a wrapper, not a port.
 
 ## Reasons
 
-The block compressor is pure per block — `bc7e_compress_blocks`'s `foreach`
-never reads another lane — so lane width cannot change a block's bytes. Scalar
-code is readable against the ISPC source, which makes the exactness test
-meaningful. Option 2 triples the code and buries the algorithm in mask
+The intended algorithm can encode one block using only its texels and
+parameters. The Zig port keeps that property, so its output is independent
+of how blocks are grouped. The ISPC build can produce different bytes as the
+lane count changes, because some branches assume the lanes agree. The
+reference build is specified in [decision 0003](0003-exactness-target.md).
+Scalar code is readable against the ISPC source, which makes the exactness
+test meaningful. Option 2 triples the code and buries the algorithm in mask
 plumbing before a single block has been compared with upstream.
 
 The upstream reference itself is built with SIMD lanes; the benchmark compares

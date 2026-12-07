@@ -3,7 +3,7 @@ kind: decision
 status: Decided
 ---
 
-# 0008: bc7e is compiled for three x86-64 levels and picks one at run time
+# 0008: bc7e picks its x86-64 kernel at run time
 
 **Kind:** `decision`
 
@@ -27,9 +27,11 @@ it runs on?
 
 ## Decision
 
-Option 2, with kernels for x86-64-v2 and x86-64-v3 beside the build's own
-target, on x86-64 only. This is the vector work
-[decision 0002](0002-scalar-port-first.md) left until a profile justified it.
+Option 2. On x86-64, `build.zig` links separate v2 and v3 kernels for the
+feature levels the build target does not already guarantee. The first bulk
+encode picks the last usable kernel in `build`, `base`, `v2`, `v3` order. This
+is the vector work [decision 0002](0002-scalar-port-first.md) deferred until a
+profile justified it.
 
 ## Reasons
 

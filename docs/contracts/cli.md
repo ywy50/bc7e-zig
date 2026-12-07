@@ -37,7 +37,7 @@ bc7enc --preset basic --mips --srgb texture.png -o texture.ktx2
 |---|---|---|
 | 0 | none | The run finished: a container or a sweep CSV was written, or `--help` or `--version` printed and stopped |
 | 1 | other | A failure with no code of its own: out of memory, an internal error |
-| 2 | usage | An argument was wrong, a value was missing, or two files named by the arguments are the same file. The usage was printed and no output was written |
+| 2 | usage | An argument was wrong, a value was missing, or an output aliases an input or another output. The tool prints usage. An [alias refusal](report.md#guarantees) can leave an empty output file |
 | 3 | cannot read | An input file could not be opened or read: missing, a directory, no permission |
 | 4 | cannot decode | An input was read but cannot be used: not a PNG the reader accepts ([`png-input.md`](png-input.md)), or a sweep listing with no picture in it |
 | 5 | cannot write | An output file could not be created or written |
