@@ -110,6 +110,8 @@ is the procedure.
 
 ### Fixed
 
+- Windows verifies staged DDS and KTX2 output through its readable file
+  handle before atomically publishing it.
 - The changelog checker rejects malformed release versions and dates that do
   not exist on the calendar. The release checksum manifest covers only the
   targets built by the current `tools/dist.sh` invocation.
