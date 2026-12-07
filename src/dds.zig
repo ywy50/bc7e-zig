@@ -297,26 +297,37 @@ test "invalid mip chains are rejected before writing" {
         .{ .width = 8, .height = 8, .blocks = &block },
         .{ .width = 8, .height = 8, .blocks = &block },
     };
-    try std.testing.expectError(error.BadMipChain, validateChain(.bc7, &same_size));
-
     var small: [16]u8 = @splat(0);
     const skipped = [_]Level{
         .{ .width = 8, .height = 8, .blocks = &block },
         .{ .width = 2, .height = 2, .blocks = &small },
     };
-    try std.testing.expectError(error.BadMipChain, validateChain(.bc7, &skipped));
-
     const zero = [_]Level{.{ .width = 0, .height = 4, .blocks = &block }};
-    try std.testing.expectError(error.BadDimensions, validateChain(.bc7, &zero));
-
     const short = [_]Level{.{ .width = 8, .height = 8, .blocks = block[0..32] }};
-    try std.testing.expectError(error.LengthMismatch, validateChain(.bc7, &short));
-
+    const short_tail = [_]Level{
+        .{ .width = 8, .height = 8, .blocks = &block },
+        .{ .width = 4, .height = 4, .blocks = small[0 .. small.len - 1] },
+    };
     const extra_after_one = [_]Level{
         .{ .width = 1, .height = 1, .blocks = &small },
         .{ .width = 1, .height = 1, .blocks = &small },
     };
-    try std.testing.expectError(error.BadMipChain, validateChain(.bc7, &extra_after_one));
+    const invalid = [_]struct { levels: []const Level, want: anyerror }{
+        .{ .levels = &same_size, .want = error.BadMipChain },
+        .{ .levels = &skipped, .want = error.BadMipChain },
+        .{ .levels = &zero, .want = error.BadDimensions },
+        .{ .levels = &short, .want = error.LengthMismatch },
+        .{ .levels = &short_tail, .want = error.LengthMismatch },
+        .{ .levels = &extra_after_one, .want = error.BadMipChain },
+    };
+
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    for (invalid) |case| {
+        const first = case.levels[0];
+        try std.testing.expectError(case.want, write(&out.writer, .bc7, first.width, first.height, false, case.levels));
+        try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    }
 
     const good = [_]Level{
         .{ .width = 8, .height = 8, .blocks = &block },
@@ -335,7 +346,9 @@ test "the writer rejects a chain it cannot describe" {
 
     // The declared size must be the chain's own first level.
     try std.testing.expectError(error.LengthMismatch, write(&out.writer, .bc7, 4, 4, false, &levels));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
     try std.testing.expectError(error.NoLevels, write(&out.writer, .bc7, 8, 8, false, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
 }
 
 test "the DDS linear size must fit its 32-bit header field" {

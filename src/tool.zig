@@ -3632,6 +3632,17 @@ test "bounded input reads reject oversized regular files before allocating" {
     try testing.expectEqualStrings(contents, bytes);
 }
 
+fn expectFileContents(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
+    const io = testing.io;
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    try testing.expectEqual(@as(u64, expected.len), (try file.stat(io)).size);
+    const contents = try testing.allocator.alloc(u8, expected.len);
+    defer testing.allocator.free(contents);
+    try testing.expectEqual(expected.len, try file.readPositionalAll(io, contents, 0));
+    try testing.expectEqualSlices(u8, expected, contents);
+}
+
 test "a rejected container does not replace the previous file" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -3660,6 +3671,7 @@ test "a rejected container does not replace the previous file" {
     @memset(blocks, 0xAB);
     const levels = [_]dds.Level{.{ .width = size, .height = size, .blocks = blocks }};
     try testing.expectError(error.Truncated, publishRegularFile(io, tmp.dir, dest, "nope", identity, private_permissions, .dds, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, dest, "KEEP");
 
     var staged = std.Io.Writer.Allocating.init(testing.allocator);
     defer staged.deinit();
@@ -3668,32 +3680,22 @@ test "a rejected container does not replace the previous file" {
     defer testing.allocator.free(flipped);
     flipped[flipped.len - 1] ^= 0xFF;
     try testing.expectError(error.LengthMismatch, publishRegularFile(io, tmp.dir, dest, flipped, identity, private_permissions, .dds, .bc7, false, &levels));
-
-    var kept: [4]u8 = undefined;
-    {
-        const file = try tmp.dir.openFile(io, dest, .{});
-        defer file.close(io);
-        try testing.expectEqual(@as(usize, 4), try file.readPositionalAll(io, &kept, 0));
-    }
-    try testing.expectEqualStrings("KEEP", &kept);
+    try expectFileContents(tmp.dir, dest, "KEEP");
 
     try tmp.dir.rename(dest, tmp.dir, "moved.dds", io);
     try tmp.dir.createDir(io, dest, .default_dir);
     try testing.expectError(error.OutputChanged, publishRegularFile(io, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels));
     try tmp.dir.deleteDir(io, dest);
     try tmp.dir.rename("moved.dds", tmp.dir, dest, io);
+    try expectFileContents(tmp.dir, dest, "KEEP");
 
     try publishRegularFile(io, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels);
+    try expectFileContents(tmp.dir, dest, staged.written());
     const replaced = try tmp.dir.openFile(io, dest, .{});
     defer replaced.close(io);
     if (comptime @hasDecl(Permissions, "toMode")) {
         try testing.expectEqual(@as(std.posix.mode_t, 0), (try replaced.stat(io)).permissions.toMode() & 0o077);
     }
-    const got = try testing.allocator.alloc(u8, staged.written().len);
-    defer testing.allocator.free(got);
-    try testing.expectEqual(got.len, try replaced.readPositionalAll(io, got, 0));
-    try testing.expectEqualSlices(u8, staged.written(), got);
-
     // The same publish path accepts a KTX2 file the header parser reads back.
     const ktx_dest = "out.ktx2";
     {
@@ -3707,14 +3709,13 @@ test "a rejected container does not replace the previous file" {
     var ktx_staged = std.Io.Writer.Allocating.init(testing.allocator);
     defer ktx_staged.deinit();
     try ktx2.write(&ktx_staged.writer, .bc7, size, size, false, &levels);
+    const ktx_bytes = ktx_staged.written();
+    ktx_bytes[ktx_bytes.len - 1] ^= 0xFF;
+    try testing.expectError(error.LengthMismatch, publishRegularFile(io, tmp.dir, ktx_dest, ktx_bytes, ktx_identity, .default_file, .ktx2, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, ktx_dest, "KEEP");
+    ktx_bytes[ktx_bytes.len - 1] ^= 0xFF;
     try publishRegularFile(io, tmp.dir, ktx_dest, ktx_staged.written(), ktx_identity, .default_file, .ktx2, .bc7, false, &levels);
-    const ktx_file = try tmp.dir.openFile(io, ktx_dest, .{});
-    defer ktx_file.close(io);
-    const ktx_got = try testing.allocator.alloc(u8, ktx_staged.written().len);
-    defer testing.allocator.free(ktx_got);
-    try testing.expectEqual(ktx_got.len, try ktx_file.readPositionalAll(io, ktx_got, 0));
-    try testing.expectEqualSlices(u8, ktx_staged.written(), ktx_got);
-    try checkContainer(ktx_got, .ktx2, .bc7, false, &levels);
+    try expectFileContents(tmp.dir, ktx_dest, ktx_bytes);
 }
 
 test "a container publish rejects a symlink substituted for the destination" {
@@ -3741,4 +3742,6 @@ test "a container publish rejects a symlink substituted for the destination" {
     try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
     try testing.expectError(error.OutputChanged, publishRegularFile(io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels));
     try testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, dest, .{ .follow_symlinks = false })).kind);
+    try expectFileContents(tmp.dir, original, "KEEP");
+    try expectFileContents(tmp.dir, dest, "KEEP");
 }

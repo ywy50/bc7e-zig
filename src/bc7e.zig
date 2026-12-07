@@ -4497,7 +4497,7 @@ test "the alpha error term wraps in 32 bits as upstream's does" {
     try std.testing.expectEqual(@as(u64, 65025 * 70000 - (1 << 32)), alphaErrorTerm(255, 70000));
 }
 
-test "least-squares endpoint lanes match the scalar fit bit for bit" {
+test "least-squares endpoint lanes match the scalar fit at extreme selectors" {
     var prng = std.Random.DefaultPrng.init(0x42534337);
     const random = prng.random();
     for ([_][]const f32{ &tables.weights2x, &tables.weights3x, &tables.weights4x }) |weights| {

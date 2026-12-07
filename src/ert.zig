@@ -2054,10 +2054,6 @@ test "ERT matches upstream with the non-default settings" {
     try testing.expectEqualSlices(u8, bc1_expected, bc1_blocks);
 }
 
-fn unpackNone(_: [*]const u8, _: *[16]Rgba, _: u32, _: ?*anyopaque) bool {
-    return true;
-}
-
 test "ERT scores flat blocks with a zero smoothness threshold" {
     const base = [2][8]u8{
         .{ 10, 20, 0, 0, 0, 0, 0, 0 },
@@ -2075,22 +2071,59 @@ test "ERT scores flat blocks with a zero smoothness threshold" {
 }
 
 test "invalid arguments are rejected before any work" {
-    var blocks: [64]u8 = @splat(0x5A);
-    var pixels: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
-    var modified: u32 = 9;
-    const defaults = Params{};
-
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 0, 16, 4, 4, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 0, 4, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 4, 0, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 1 << 20, 1 << 20, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 1, 16, 4, 4, 4, &pixels, .{ .lookback_window_size = std.math.maxInt(u32) }, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(blocks[0..8], 1, 16, 16, 4, 4, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    // A false return that first rewrote a block, or cleared the caller's
-    // count, has already done the work the refusal is supposed to skip.
-    try std.testing.expectEqual(@as(u8, 0x5A), blocks[0]);
-    try std.testing.expectEqual(@as(u8, 0x5A), blocks[blocks.len - 1]);
-    try std.testing.expectEqual(@as(u32, 9), modified);
+    const Probe = struct {
+        fn unpack(block: [*]const u8, pixels: *[16]Rgba, index: u32, context: ?*anyopaque) bool {
+            const calls: *usize = @ptrCast(@alignCast(context.?));
+            calls.* += 1;
+            return unpackBc7(block, pixels, index, null);
+        }
+    };
+    const original = [1]u8{0x40} ++ @as([15]u8, @splat(0x5A));
+    const pixels: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
+    const scales = [_]f32{1};
+    const cases = [_]struct {
+        accepted: bool = false,
+        stride: u32 = 16,
+        width: u32 = 4,
+        height: u32 = 4,
+        block_len: usize = original.len,
+        pixel_count: usize = pixels.len,
+        scale_count: usize = scales.len,
+    }{
+        .{ .accepted = true },
+        .{ .stride = 0 },
+        .{ .stride = 15 },
+        .{ .width = 0 },
+        .{ .height = 0 },
+        .{ .width = 1 << 20, .height = 1 << 20 },
+        .{ .block_len = original.len - 1 },
+        .{ .pixel_count = pixels.len - 1 },
+        .{ .scale_count = scales.len - 1 },
+    };
+    for (cases) |case| {
+        var blocks = original;
+        var modified: u32 = 9;
+        var calls: usize = 0;
+        errdefer std.debug.print("ERT validation case: {any}\n", .{case});
+        try testing.expectEqual(case.accepted, reduceEntropy(
+            blocks[0..case.block_len],
+            1,
+            case.stride,
+            16,
+            case.width,
+            case.height,
+            4,
+            pixels[0..case.pixel_count],
+            .{},
+            &modified,
+            Probe.unpack,
+            &calls,
+            scales[0..case.scale_count],
+        ));
+        try testing.expectEqual(@as(usize, @intFromBool(case.accepted)), calls);
+        try testing.expectEqualSlices(u8, &original, &blocks);
+        try testing.expectEqual(@as(u32, 9), modified);
+    }
 }
 
 test "zero smoothness threshold still scores flat blocks" {
@@ -2113,7 +2146,8 @@ test "zero smoothness threshold still scores flat blocks" {
 }
 
 test "colour weights wrap like upstream's uint32 sum" {
-    var blocks: [16]u8 = @splat(0);
+    const original = [1]u8{0x40} ++ @as([15]u8, @splat(0));
+    var blocks = original;
     var pixels: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
     var modified: u32 = 0;
     const max = std.math.maxInt(u32);
@@ -2126,14 +2160,14 @@ test "colour weights wrap like upstream's uint32 sum" {
         .{ 0, 0, 0, 0 },
     };
     for (rejected) |weights| {
-        @memset(&blocks, 0);
+        blocks = original;
         modified = 7;
         const params = Params{ .color_weights = weights };
-        try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 4, 4, 4, &pixels, params, &modified, unpackNone, null, null));
+        try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 4, 4, 4, &pixels, params, &modified, unpackBc7, null, null));
         // A wrapped total is refused before the pass, the same as a zero
         // dimension: a false return that already rewrote a block or cleared
         // the caller's count has done the work the refusal skips.
-        try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &blocks);
+        try std.testing.expectEqualSlices(u8, &original, &blocks);
         try std.testing.expectEqual(@as(u32, 7), modified);
     }
 
@@ -2144,7 +2178,7 @@ test "colour weights wrap like upstream's uint32 sum" {
     };
     for (accepted) |weights| {
         const params = Params{ .color_weights = weights };
-        try std.testing.expect(reduceEntropy(&blocks, 1, 16, 16, 4, 4, 4, &pixels, params, &modified, unpackNone, null, null));
+        try std.testing.expect(reduceEntropy(&blocks, 1, 16, 16, 4, 4, 4, &pixels, params, &modified, unpackBc7, null, null));
     }
 }
 

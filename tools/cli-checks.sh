@@ -195,8 +195,10 @@ check encode-bc4-fast 0 stdout "level(s)" --pixel-format bc4 --bc45-hq off \
     "$png" -o "$work/bc4fast.dds"
 check encode-bc4-radius 0 stdout "level(s)" --pixel-format bc4 --bc45-radius 9 \
     "$png" -o "$work/bc4r9.dds"
-check encode-scalar-mode6 0 stdout "level(s)" --bc7-encoder scalar --scalar-mode6-only \
-    "$png" -o "$work/scalar-m6.dds"
+# The unrestricted scalar encode uses mode 1 on this fixture. Forcing mode 6
+# must select it for all 512 blocks in the encoded payload.
+check encode-scalar-mode6 0 stdout '^  bc7 modes 0:0 1:0 2:0 3:0 4:0 5:0 6:512 7:0$' \
+    --bc7-encoder scalar --scalar-mode6-only --report - "$mixed" -o "$work/scalar-m6.dds"
 check bad-bc45-hq 2 stderr "BadBc45Hq" --bc45-hq maybe "$png"
 check bad-bc45-modes 2 stderr "BadBc45Modes" --bc45-modes 7 "$png"
 check bad-bc45-radius 2 stderr "BadBc45Radius" --bc45-radius 33 "$png"
@@ -311,56 +313,49 @@ fi
 printf '%s\n%s\n' "$png" "$mixed" >"$work/sweep-two.txt"
 "$tool" --preset ultrafast --sweep "$work/sweep-two.txt" --report "$work/sweep-two.csv" >/dev/null
 if ! awk -F, '
-    NR == 1 { next }
+    NR == 1 {
+        if (NF != 7 || $1 != "lambda") bad = 1
+        next
+    }
     {
-        sr = 0; sp = 0; n = 0
-        for (i = 4; i <= NF; i += 2) { sr += $i; sp += $(i + 1); n++ }
-        if (n < 2) { bad = 1 }
-        e1 = $2 - sr / n; if (e1 < 0) e1 = -e1
-        e2 = $3 - sp / n; if (e2 < 0) e2 = -e2
+        if (NF != 7) bad = 1
+        for (i = 1; i <= NF; i++) {
+            if ($i !~ /^[0-9]+[.][0-9]+$/) bad = 1
+        }
+        e1 = $2 - ($4 + $6) / 2; if (e1 < 0) e1 = -e1
+        e2 = $3 - ($5 + $7) / 2; if (e2 < 0) e2 = -e2
         if (e1 > 0.000001 || e2 > 0.000001) { bad = 1 }
     }
-    END { exit bad }
+    END { exit (NR != 16 || bad) }
 ' "$work/sweep-two.csv"; then
-    echo "FAIL sweep-averages: an average column is not the mean of its pictures"
+    echo "FAIL sweep-averages: expected fifteen numeric rows with two pictures and matching averages"
     fail=$((fail + 1))
 fi
 # A mask applied to a format that stores no alpha changes nothing, so the run
 # says so instead of only printing that it covered the region.
-"$tool" --pixel-format bc4 --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert1.dds" \
-    >/dev/null 2>"$work/inert1.err" || true
-if ! grep -q "no effect on bc4" "$work/inert1.err"; then
-    echo "FAIL alpha-inert-bc4: no warning for a mask on a format without alpha"
-    fail=$((fail + 1))
-fi
-"$tool" --pixel-format bc7 --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert2.dds" \
-    >/dev/null 2>"$work/inert2.err" || true
-if grep -q "has no effect" "$work/inert2.err"; then
+check alpha-inert-bc4 0 stderr "no effect on bc4" --pixel-format bc4 \
+    --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert1.dds"
+check alpha-carried-bc7 0 stdout "level(s)" --pixel-format bc7 \
+    --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert2.dds"
+if grep -q "has no effect" "$work/alpha-carried-bc7.err"; then
     echo "FAIL alpha-carried-bc7: a warning for a format that stores alpha"
     fail=$((fail + 1))
 fi
-"$tool" --pixel-format bc1 --bc1-3color --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert3.dds" \
-    >/dev/null 2>"$work/inert3.err" || true
-if grep -q "has no effect" "$work/inert3.err"; then
+check alpha-carried-bc1-3color 0 stdout "level(s)" --pixel-format bc1 --bc1-3color \
+    --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert3.dds"
+if grep -q "has no effect" "$work/alpha-carried-bc1-3color.err"; then
     echo "FAIL alpha-carried-bc1-3color: a warning although the flag uses alpha"
     fail=$((fail + 1))
 fi
 # RDO scores BC4 on red and BC5 on red and green whatever the block stores, so
 # a run that stores other channels warns. The bytes are upstream's, unchanged.
-"$tool" --pixel-format bc4 --bc4-channel 2 --rdo-lambda 1 "$png" -o "$work/score1.dds" \
-    >"$work/score1.out" 2>"$work/score1.err" || true
-if ! grep -q "RDO scores BC4 on red" "$work/score1.err"; then
-    echo "FAIL rdo-unscored-channel: no warning for --bc4-channel 2 with a lambda"
-    fail=$((fail + 1))
-fi
-"$tool" --pixel-format bc5 --bc5-channels 2,3 --rdo-lambda 1 "$png" -o "$work/score2.dds" \
-    >/dev/null 2>"$work/score2.err" || true
-if ! grep -q "RDO scores BC4 on red" "$work/score2.err"; then
-    echo "FAIL rdo-unscored-channel-bc5: no warning for --bc5-channels 2,3 with a lambda"
-    fail=$((fail + 1))
-fi
-"$tool" --pixel-format bc4 --rdo-lambda 1 "$png" -o "$work/score3.dds" >/dev/null 2>"$work/score3.err" || true
-if grep -q "RDO scores BC4" "$work/score3.err"; then
+check rdo-unscored-channel 0 stderr "RDO scores BC4 on red" --pixel-format bc4 \
+    --bc4-channel 2 --rdo-lambda 1 "$png" -o "$work/score1.dds"
+check rdo-unscored-channel-bc5 0 stderr "RDO scores BC4 on red and BC5 on red and green" \
+    --pixel-format bc5 --bc5-channels 2,3 --rdo-lambda 1 "$png" -o "$work/score2.dds"
+check rdo-scored-channel 0 stdout "level(s)" --pixel-format bc4 \
+    --rdo-lambda 1 "$png" -o "$work/score3.dds"
+if grep -q "RDO scores BC4" "$work/rdo-scored-channel.err"; then
     echo "FAIL rdo-scored-channel: a warning for the channel the pass scores"
     fail=$((fail + 1))
 fi
@@ -409,24 +404,30 @@ fi
 # Concurrent runs share one row file, which is how a batch encodes: the row
 # append is a critical section under an exclusive lock, so four runs produce
 # four rows, one per lambda, none overwritten or torn.
-rm -f "$work/parallel.csv"
-for lambda in 0.25 0.5 0.75 1.5; do
+parallel_lambdas='0.25 0.5 0.75 1.5'
+for lambda in $parallel_lambdas; do
+    "$tool" "$png" -o "$work/reference-$lambda.dds" --csv - --rdo-lambda "$lambda"
+done >"$work/parallel-expected.csv" 2>"$work/parallel-reference.err"
+LC_ALL=C sort "$work/parallel-expected.csv" >"$work/parallel-expected.sorted"
+
+parallel_pids=
+for lambda in $parallel_lambdas; do
     "$tool" "$png" -o "$work/parallel-$lambda.dds" --csv "$work/parallel.csv" \
         --rdo-lambda "$lambda" >/dev/null &
+    parallel_pids="$parallel_pids $!"
 done
-wait
-rows=$(wc -l <"$work/parallel.csv")
-if [ "$rows" -ne 4 ]; then
-    echo "FAIL csv-concurrent: $rows rows after four runs, wanted 4"
-    fail=$((fail + 1))
-fi
-for lambda in 0.25 0.5 0.75 1.5; do
-    count=$(grep -c "^$lambda" "$work/parallel.csv" || true)
-    if [ "$count" -ne 1 ]; then
-        echo "FAIL csv-concurrent: lambda $lambda appears $count times, wanted 1"
+for pid in $parallel_pids; do
+    if ! wait "$pid"; then
+        echo "FAIL csv-concurrent: writer $pid failed"
         fail=$((fail + 1))
     fi
 done
+if [ ! -f "$work/parallel.csv" ] || [ "$(wc -l <"$work/parallel.csv")" -ne 4 ] ||
+    ! LC_ALL=C sort "$work/parallel.csv" >"$work/parallel.sorted" ||
+    ! cmp -s "$work/parallel-expected.sorted" "$work/parallel.sorted"; then
+    echo "FAIL csv-concurrent: expected four complete rows matching the serial runs"
+    fail=$((fail + 1))
+fi
 check csv-equals-output 2 stderr "CsvIsOutput" "$png" -o "$work/csv3.dds" --csv "$work/csv3.dds"
 
 # The measurement writers must not be able to destroy a file the run reads or
@@ -463,9 +464,13 @@ printf '%s\n' "$png" >"$work/sweep-one.txt"
     --csv "$work/single.csv" "$png" -o "$work/single.dds" >/dev/null
 "$tool" --preset ultrafast --perceptual --sweep "$work/sweep-one.txt" \
     --report "$work/sweep-one.csv" >/dev/null
-single_row=$(awk -F, '$1 == "1.000000" { print $2 "," $3 }' "$work/single.csv")
-sweep_row=$(awk -F, '$1 == "1.000000" { print $4 "," $5 }' "$work/sweep-one.csv")
-if [ "$single_row" != "$sweep_row" ]; then
+single_row=$(awk -F, 'NF == 3 && $1 == "1.000000" { print $2 "," $3 }' "$work/single.csv")
+sweep_row=$(awk -F, 'NF == 5 && $1 == "1.000000" { print $4 "," $5 }' "$work/sweep-one.csv")
+if [ "$single_row" != "$sweep_row" ] ||
+    ! printf '%s\n' "$single_row" | awk -F, '
+        NF == 2 && $1 ~ /^[0-9]+[.][0-9]+$/ && $2 ~ /^[0-9]+[.][0-9]+$/ { valid++ }
+        END { exit (NR != 1 || valid != 1) }
+    '; then
     echo "FAIL sweep-matches-single: single '$single_row' sweep '$sweep_row'"
     fail=$((fail + 1))
 else

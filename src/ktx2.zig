@@ -523,8 +523,16 @@ test "a BC1 chain is aligned to its 8-byte block and rejected if mismatched" {
     try std.testing.expectEqualSlices(u8, &level0, bytes[level0_offset..][0..level0.len]);
 
     // A declared size that is not the chain's first level is refused.
+    const written_len = bytes.len;
     try std.testing.expectError(error.LengthMismatch, write(&out.writer, .bc1, 8, 8, false, &levels));
+    try std.testing.expectEqual(written_len, out.written().len);
     try std.testing.expectError(error.NoLevels, write(&out.writer, .bc1, 16, 16, false, &.{}));
+    try std.testing.expectEqual(written_len, out.written().len);
+
+    var short_tail = levels;
+    short_tail[1].blocks = level1[0 .. level1.len - 1];
+    try std.testing.expectError(error.LengthMismatch, write(&out.writer, .bc1, 16, 16, false, &short_tail));
+    try std.testing.expectEqual(written_len, out.written().len);
 }
 
 test "sRGB selects the SRGB Vulkan formats" {
