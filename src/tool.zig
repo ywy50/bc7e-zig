@@ -596,7 +596,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
             // read, and only then emptied: a sweep output that names the listing
             // or one of its pictures would destroy the input it just measured.
             refuseReservedDevice(init.io, path, false);
-            const file = workDir(init.io).createFile(init.io, path, .{ .truncate = false }) catch |err| {
+            const file = openOutputFile(init.io, path) catch |err| {
                 failWrite(init.io, path, err);
             };
             defer file.close(init.io);
@@ -740,6 +740,11 @@ fn failUsage(io: std.Io, comptime fmt: []const u8, args: anytype) noreturn {
 fn failWrite(io: std.Io, path: []const u8, err: anyerror) noreturn {
     printStderr(io, "bc7enc: cannot write {s}: {s}\n", .{ path, @errorName(err) });
     exit(exitFor(err, .cannot_write));
+}
+
+fn openOutputFile(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.File {
+    // Windows needs read access to query file identity and kind on this handle.
+    return workDir(io).createFile(io, path, .{ .read = builtin.os.tag == .windows, .truncate = false });
 }
 
 /// Put a regular file back to `length` after a write that stopped early.
@@ -1976,7 +1981,7 @@ pub fn run(init: std.process.Init) !void {
     }
 
     refuseReservedDevice(init.io, options.output, false);
-    var out_file = workDir(init.io).createFile(init.io, options.output, .{ .truncate = false }) catch |err| {
+    var out_file = openOutputFile(init.io, options.output) catch |err| {
         failWrite(init.io, options.output, err);
     };
     var out_open = true;
@@ -1994,7 +1999,7 @@ pub fn run(init: std.process.Init) !void {
     var unpack_file: ?std.Io.File = null;
     if (options.unpack) |unpack| {
         refuseReservedDevice(init.io, unpack, false);
-        const file = workDir(init.io).createFile(init.io, unpack, .{ .truncate = false }) catch |err| {
+        const file = openOutputFile(init.io, unpack) catch |err| {
             failWrite(init.io, unpack, err);
         };
         unpack_file = file;
@@ -2019,7 +2024,7 @@ pub fn run(init: std.process.Init) !void {
     if (options.csv) |csv_path| {
         if (!csv_to_stdout) {
             refuseReservedDevice(init.io, csv_path, false);
-            const file = workDir(init.io).createFile(init.io, csv_path, .{ .truncate = false }) catch |err| {
+            const file = openOutputFile(init.io, csv_path) catch |err| {
                 failWrite(init.io, csv_path, err);
             };
             csv_file = file;
@@ -2038,7 +2043,7 @@ pub fn run(init: std.process.Init) !void {
     if (options.report) |report_path| {
         if (!report_to_stdout) {
             refuseReservedDevice(init.io, report_path, false);
-            const file = workDir(init.io).createFile(init.io, report_path, .{ .truncate = false }) catch |err| {
+            const file = openOutputFile(init.io, report_path) catch |err| {
                 failWrite(init.io, report_path, err);
             };
             report_file = file;
