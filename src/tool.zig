@@ -749,6 +749,12 @@ fn failWrite(io: std.Io, path: []const u8, err: anyerror) noreturn {
     exit(exitFor(err, .cannot_write));
 }
 
+fn bufferedWriteError(writer: *const std.Io.File.Writer) anyerror {
+    if (writer.err) |err| return err;
+    if (writer.seek_err) |err| return err;
+    return error.WriteFailed;
+}
+
 fn openOutputFile(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.File {
     // Windows needs read access to query file identity and kind on this handle.
     return workDir(io).createFile(io, path, .{ .read = builtin.os.tag == .windows, .truncate = false });
@@ -940,8 +946,11 @@ fn rewriteOutput(io: std.Io, file: std.Io.File, path: []const u8, regular: bool,
 
     var buffer: [4096]u8 = undefined;
     var writer = file.writer(io, &buffer);
-    try @call(.auto, write, .{&writer.interface} ++ args);
-    try writer.interface.flush();
+    @call(.auto, write, .{&writer.interface} ++ args) catch |err| {
+        if (err == error.WriteFailed) return bufferedWriteError(&writer);
+        return err;
+    };
+    writer.interface.flush() catch return bufferedWriteError(&writer);
 }
 
 /// Append at the current file size under the same lock as in-place rewrites.
@@ -960,14 +969,20 @@ fn appendCsvRow(io: std.Io, file: std.Io.File, path: []const u8, row: []const u8
     };
 }
 
-fn readBoundedInput(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize) std.Io.Reader.LimitedAllocError![]u8 {
+fn readBoundedInput(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize) ![]u8 {
     if (file.stat(io) catch null) |stat| {
         if (stat.kind == .file and stat.size > max_bytes) return error.StreamTooLong;
     }
     // Streams may have no reported size, and regular files can grow after stat.
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    return reader.interface.allocRemaining(allocator, .limited(max_bytes));
+    return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| {
+        if (err == error.ReadFailed) {
+            if (reader.err) |cause| return cause;
+            if (reader.seek_err) |cause| return cause;
+        }
+        return err;
+    };
 }
 
 /// Read and decode an already-open PNG. A read failure reports the path and

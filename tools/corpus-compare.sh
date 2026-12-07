@@ -75,14 +75,16 @@ payload() { tail -c +149 "$1"; }
 # The measurement reads the blocks, not the container: the original's DDS for
 # a picture under four texels a side declares no mip level, which psnr refuses.
 rgba_psnr() {
-    payload "$4" >"$work/measure.bin"
-    # This function runs inside a substitution, so a failing psnr would not
-    # stop the script; an empty figure would be printed as 0 dB.
-    local value
-    value=$("$psnr" --format bc7 "$1" "$2" "$3" "$work/measure.bin" | sed -n 's/.*rgba=\([^ ]*\) dB.*/\1/p') || true
+    payload "$4" >"$work/measure.bin" || return
+    local value status
+    value=$("$psnr" --format bc7 "$1" "$2" "$3" "$work/measure.bin" | sed -n 's/.*rgba=\([^ ]*\) dB.*/\1/p') || {
+        status=$?
+        printf 'corpus-compare: PSNR measurement failed for %s (status %s)\n' "$4" "$status" >&2
+        return "$status"
+    }
     case "$value" in
         ''|*[[:space:]]*)
-            echo "corpus-compare: PSNR measurement produced no rgba figure" >&2
+            printf 'corpus-compare: PSNR measurement produced no rgba figure for %s\n' "$4" >&2
             return 1
             ;;
     esac

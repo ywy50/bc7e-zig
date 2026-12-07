@@ -679,7 +679,9 @@ before the BC1, BC3-colour and BC7 calls.
 
 `applyLevel(allocator, blocks, block_pixels, blocks_x, blocks_y, format,
 settings, bc1_settings) !u32` is the whole post-process for one level and
-returns the number of blocks written. It is the function the tool calls:
+returns the number of blocks written. Both block-grid dimensions must be
+positive. A zero dimension returns `error.LengthMismatch` in every format,
+as tested in `src/ert.zig`. The tool calls it for these formats.
 
 | Format | What runs |
 |---|---|

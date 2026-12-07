@@ -129,7 +129,8 @@ check bad-bc4-channel 2 stderr "BadBc45Channel" --bc4-channel 4 "$png"
 # picture was unreadable.
 check bad-png 4 stderr "cannot decode $work/not-a-png.png: NotPng" "$work/not-a-png.png"
 mkdir -p "$work/a-directory"
-check input-is-directory 3 stderr "cannot read $work/a-directory" "$work/a-directory" -o "$work/dir.dds"
+check input-is-directory 3 stderr "cannot read $work/a-directory: IsDir" "$work/a-directory" -o "$work/dir.dds"
+check sweep-list-is-directory 3 stderr "cannot read $work/a-directory: IsDir" --sweep "$work/a-directory"
 check output-is-directory 5 stderr "cannot write $work/a-directory: IsDir" "$png" -o "$work/a-directory"
 check unpack-is-directory 5 stderr "cannot write $work/a-directory: IsDir" "$png" -o "$work/dir2.dds" \
     --unpack "$work/a-directory"
@@ -653,6 +654,21 @@ if [ -c /dev/full ]; then
     check output-dev-full 5 stderr "cannot write /dev/full" "$png" -o /dev/full
 else
     echo "SKIP output-dev-full: /dev/full is not a character device"
+fi
+if [ "$(uname -s)" = Linux ]; then
+    printf '%s\n' "$png" >"$work/write-limit.list"
+    status=0
+    message=$(
+        trap '' XFSZ
+        ulimit -f 0
+        "$tool" --sweep "$work/write-limit.list" --report "$work/write-limit.csv" 2>&1
+    ) || status=$?
+    if [ "$status" -eq 5 ] && [ "$message" = "bc7enc: cannot write $work/write-limit.csv: FileTooBig" ]; then
+        echo "OK   sweep-write-limit"
+    else
+        echo "FAIL sweep-write-limit: exit $status, $message"
+        fail=$((fail + 1))
+    fi
 fi
 if command -v mkfifo >/dev/null 2>&1; then
     rm -f "$work/out.fifo"

@@ -1336,6 +1336,7 @@ pub fn applyLevel(
     settings: Settings,
     bc1: Bc1Settings,
 ) !u32 {
+    if (blocks_x == 0 or blocks_y == 0) return error.LengthMismatch;
     const block_bytes: usize = switch (format) {
         .bc1, .bc4 => 8,
         .bc3, .bc5, .bc7 => 16,
@@ -2328,6 +2329,13 @@ test "a block grid whose product overflows u32 is rejected, not trapped" {
     var blocks: [16]u8 = @splat(0);
     var pixels: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
     try testing.expectError(error.LengthMismatch, applyLevel(testing.allocator, &blocks, &pixels, 65536, 65536, .bc7, .{}, .{}));
+}
+
+test "an RDO level rejects a zero-sized block grid in every format" {
+    for ([_]Format{ .bc1, .bc3, .bc4, .bc5, .bc7 }) |format| {
+        try testing.expectError(error.LengthMismatch, applyLevel(testing.allocator, &.{}, &.{}, 0, 1, format, .{}, .{}));
+        try testing.expectError(error.LengthMismatch, applyLevel(testing.allocator, &.{}, &.{}, 1, 0, format, .{}, .{}));
+    }
 }
 
 test "a later allocation failure frees the threaded pass buffers once" {
