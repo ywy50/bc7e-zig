@@ -92,7 +92,7 @@ Slowest preset, `--rdo-lambda 1.0 --rdo-sequential` against the original's
 `-z1.0 -zt`. Sizes in bytes; packed is `zstd -19` of the blocks; PSNR is RGBA,
 in dB.
 
-| Picture | Blocks | Packed | Packed with RDO | Saved | PSNR | PSNR with RDO | RDO blocks equal the original |
+| Picture | BC7 payload bytes | Packed | Packed with RDO | Saved | PSNR | PSNR with RDO | RDO blocks equal the original |
 |---|---|---|---|---|---|---|---|
 | photo-rose | 3456 | 3469 | 3175 | 8.5% | 39.632 | 36.788 | yes |
 | photo-kodim04 | 393216 | 369286 | 298699 | 19.1% | 47.537 | 40.706 | yes |
