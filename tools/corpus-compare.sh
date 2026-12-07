@@ -210,12 +210,23 @@ else
     printf -- '- Graphics card: not checked on every picture; no headless OpenGL context.\n'
 fi
 printf -- '- Every level of each picture'"'"'s BC7 mip chain through texture2ddecoder and the graphics card: %d of %d levels differ; the card decoded %d of them.\n' "$mip_bad" "$mip_levels" "$((mip_levels - mip_no_gpu))"
-printf -- '- BC1, BC3, BC4 and BC5 through the same two decoders, largest difference over every picture:\n'
-printf '%s' "$other_lines" | awk '
+printf -- '- BC1, BC3, BC4 and BC5, largest difference over the pictures each decoder checked:\n'
+printf '%s' "$other_lines" | awk -v pictures="$outside_pictures" '
     { for (i = 1; i <= NF; i++) { if ($i == "software") { split($(i + 1), a, "="); if (a[2] > soft[$1]) soft[$1] = a[2] + 0; seen[$1] = 1 }
                                   if ($i == "pillow") { split($(i + 1), c, "="); if (c[2] > pil[$1]) pil[$1] = c[2] + 0 }
-                                  if ($i == "gpu") { split($(i + 1), b, "="); if (b[2] > card[$1]) card[$1] = b[2] + 0 } } }
-    END { for (f in seen) printf "  - %s: software %d, Pillow reading the DDS %d, graphics card %d\n", f, soft[f], pil[f], card[f] }' | sort
+                                  if ($i == "gpu" && $(i + 1) ~ /^max=[0-9]+$/) {
+                                      split($(i + 1), b, "="); if (b[2] > card[$1]) card[$1] = b[2] + 0
+                                      card_checked[$1]++
+                                  } } }
+    END {
+        for (f in seen) {
+            printf "  - %s: software %d, Pillow reading the DDS %d, ", f, soft[f], pil[f]
+            if (card_checked[f])
+                printf "graphics card %d (%d of %d pictures checked)\n", card[f], card_checked[f], pictures
+            else
+                print "graphics card not checked"
+        }
+    }' | sort
 printf -- '- ImageMagick'"'"'s DDS reader against the tool'"'"'s own decode, on the %d pictures whose sides are multiples of four: %d differ:%s\n' "$magick_checked" "$magick_bad" "${magick_names:- none}"
 if [ -n "$ktx" ]; then
     # shellcheck disable=SC2016 # backticks are markdown in the report, not command substitution
