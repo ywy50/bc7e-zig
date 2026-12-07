@@ -16,6 +16,9 @@ The report is `src/report.zig`, new code under the MIT licence. `FILE` may be
 line go to stderr. `--csv -` in the same run also writes its row to stdout,
 before the report. Anything else is a file the tool creates, refuses to alias
 with its other inputs and outputs, and truncates only if it is a regular file.
+For regular files, the report, sweep CSV, and unpacked PNG hold an exclusive
+file lock from truncation through the write and any short-write rollback.
+The tool warns and proceeds if the filesystem reports `FileLocksUnsupported`.
 
 ## What it holds
 

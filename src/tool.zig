@@ -604,18 +604,8 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                 failWrite(init.io, path, err);
             };
             refuseRoleCollision(arena, init.io, "Sweep", path, identity, roles.items);
-            if (isRegularFile(init.io, file) catch |err| failWrite(init.io, path, err)) {
-                file.setLength(init.io, 0) catch |err| {
-                    failWrite(init.io, path, err);
-                };
-            }
-            var file_writer = file.writer(init.io, &buffer);
-            writeSweepCsv(&file_writer.interface, paths, rates, psnrs) catch |err| {
-                undoShortWrite(init.io, file, path, 0);
-                failWrite(init.io, path, err);
-            };
-            file_writer.interface.flush() catch |err| {
-                undoShortWrite(init.io, file, path, 0);
+            const regular = isRegularFile(init.io, file) catch |err| failWrite(init.io, path, err);
+            rewriteOutput(init.io, file, path, regular, writeSweepCsv, .{ paths, rates, psnrs }) catch |err| {
                 failWrite(init.io, path, err);
             };
             const line = try std.fmt.allocPrint(arena, "wrote {s}: {d} picture(s), {d} lambda(s)\n", .{
@@ -846,6 +836,7 @@ fn publishRegularFile(
     staged.close(io);
     staged_open = false;
 
+    try atomic.file.sync(io);
     if (dir.openFile(io, dest, .{})) |existing| {
         defer existing.close(io);
         const now = try openFileIdentity(io, existing);
@@ -897,25 +888,36 @@ fn failDecode(io: std.Io, path: []const u8, err: anyerror) noreturn {
     exit(exitFor(err, .cannot_decode));
 }
 
-/// Append one row to the CSV file a run shares with other runs.
-///
-/// The row is written at the file's current size, read under an exclusive lock:
-/// the Io API has no append mode, and a positional write at a size two
-/// processes both observed silently drops one of the rows. A filesystem that
-/// cannot lock (`FileLocksUnsupported`, which some network mounts report) still
-/// gets the row, with a warning, because refusing would break a single writer
-/// there; concurrent writers on such a mount are not protected.
-fn appendCsvRow(io: std.Io, file: std.Io.File, path: []const u8, row: []const u8) void {
-    const locked: bool = blk: {
-        file.lock(io, .exclusive) catch |err| switch (err) {
-            error.FileLocksUnsupported => {
-                printStderr(io, "bc7enc: warning: cannot lock {s}: FileLocksUnsupported; a concurrent run sharing it may lose a row\n", .{path});
-                break :blk false;
-            },
-            else => failWrite(io, path, err),
-        };
-        break :blk true;
+fn lockOutput(io: std.Io, file: std.Io.File, path: []const u8) !bool {
+    file.lock(io, .exclusive) catch |err| switch (err) {
+        error.FileLocksUnsupported => {
+            printStderr(io, "bc7enc: warning: cannot lock {s}: FileLocksUnsupported; concurrent runs sharing it may lose data\n", .{path});
+            return false;
+        },
+        else => return err,
     };
+    return true;
+}
+
+/// Keep the truncate, write and any rollback under the same lock. A second
+/// writer can otherwise truncate between writes or leave a tail from a longer
+/// output. Devices and pipes have no regular file contents to replace.
+fn rewriteOutput(io: std.Io, file: std.Io.File, path: []const u8, regular: bool, comptime write: anytype, args: anytype) !void {
+    const locked = if (regular) try lockOutput(io, file, path) else false;
+    defer if (locked) file.unlock(io);
+    if (regular) try file.setLength(io, 0);
+    errdefer if (regular) undoShortWrite(io, file, path, 0);
+
+    var buffer: [4096]u8 = undefined;
+    var writer = file.writer(io, &buffer);
+    try @call(.auto, write, .{&writer.interface} ++ args);
+    try writer.interface.flush();
+}
+
+/// Append at the current file size under the same lock as in-place rewrites.
+/// Two runs that both observe the same size would write at the same offset.
+fn appendCsvRow(io: std.Io, file: std.Io.File, path: []const u8, row: []const u8) void {
+    const locked = lockOutput(io, file, path) catch |err| failWrite(io, path, err);
     defer if (locked) file.unlock(io);
 
     const size = (file.stat(io) catch |err| failWrite(io, path, err)).size;
@@ -2091,19 +2093,7 @@ pub fn run(init: std.process.Init) !void {
         checkContainer(staged_out.written(), output_format, container_format, options.srgb, dds_levels) catch |err| {
             failWrite(init.io, options.output, err);
         };
-        if (out_regular) {
-            out_file.setLength(init.io, 0) catch |err| {
-                failWrite(init.io, options.output, err);
-            };
-        }
-        var out_buffer: [4096]u8 = undefined;
-        var out_writer = out_file.writer(init.io, &out_buffer);
-        out_writer.interface.writeAll(staged_out.written()) catch |err| {
-            if (out_regular) undoShortWrite(init.io, out_file, options.output, 0);
-            failWrite(init.io, options.output, err);
-        };
-        out_writer.interface.flush() catch |err| {
-            if (out_regular) undoShortWrite(init.io, out_file, options.output, 0);
+        rewriteOutput(init.io, out_file, options.output, out_regular, std.Io.Writer.writeAll, .{staged_out.written()}) catch |err| {
             failWrite(init.io, options.output, err);
         };
     }
@@ -2135,19 +2125,8 @@ pub fn run(init: std.process.Init) !void {
             failWrite(init.io, unpack, reported);
         };
         const file = unpack_file.?;
-        if (isRegularFile(init.io, file) catch |err| failWrite(init.io, unpack, err)) {
-            file.setLength(init.io, 0) catch |err| {
-                failWrite(init.io, unpack, err);
-            };
-        }
-        var unpack_buffer: [4096]u8 = undefined;
-        var unpack_writer = file.writer(init.io, &unpack_buffer);
-        unpack_writer.interface.writeAll(png_out.written()) catch |err| {
-            undoShortWrite(init.io, file, unpack, 0);
-            failWrite(init.io, unpack, err);
-        };
-        unpack_writer.interface.flush() catch |err| {
-            undoShortWrite(init.io, file, unpack, 0);
+        const regular = isRegularFile(init.io, file) catch |err| failWrite(init.io, unpack, err);
+        rewriteOutput(init.io, file, unpack, regular, std.Io.Writer.writeAll, .{png_out.written()}) catch |err| {
             failWrite(init.io, unpack, err);
         };
         const unpack_line = try std.fmt.allocPrint(arena, "wrote {s}: {d}x{d} RGBA, level {d}\n", .{
@@ -2222,19 +2201,21 @@ pub fn run(init: std.process.Init) !void {
             try stdout_writer.interface.flush();
         } else {
             const file = report_file.?;
-            if (isRegularFile(init.io, file) catch |err| failWrite(init.io, report_path, err)) {
-                file.setLength(init.io, 0) catch |err| {
-                    failWrite(init.io, report_path, err);
-                };
-            }
-            var report_buffer: [4096]u8 = undefined;
-            var file_writer = file.writer(init.io, &report_buffer);
-            report.write(&file_writer.interface, options.input, level.width, level.height, paddedTexels(level), format_name, report.carriedChannels(options.pixel_format), levels.len, report_threads, block_list[0].len, deflate_bytes, metrics, modes) catch |err| {
-                undoShortWrite(init.io, file, report_path, 0);
-                failWrite(init.io, report_path, err);
-            };
-            file_writer.interface.flush() catch |err| {
-                undoShortWrite(init.io, file, report_path, 0);
+            const regular = isRegularFile(init.io, file) catch |err| failWrite(init.io, report_path, err);
+            rewriteOutput(init.io, file, report_path, regular, report.write, .{
+                options.input,
+                level.width,
+                level.height,
+                paddedTexels(level),
+                format_name,
+                report.carriedChannels(options.pixel_format),
+                levels.len,
+                report_threads,
+                block_list[0].len,
+                deflate_bytes,
+                metrics,
+                modes,
+            }) catch |err| {
                 failWrite(init.io, report_path, err);
             };
             const report_line = try std.fmt.allocPrint(arena, "wrote {s}: {d}x{d} report\n", .{
@@ -3371,6 +3352,40 @@ test "BC1 and BC3 levels write the matching container formats" {
         const expected = rgbcx.encodeBc3(10, &block, 5, rgbcx.BC4_USE_ALL_MODES);
         try testing.expectEqualSlices(u8, &expected, bc3[index * 16 ..][0..16]);
     }
+}
+
+test "an in-place output rewrite holds the lock through rollback" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = "output";
+    const file = try tmp.dir.createFile(io, path, .{ .read = true });
+    defer file.close(io);
+    const other = try tmp.dir.openFile(io, path, .{ .mode = .read_write });
+    defer other.close(io);
+    const supported = other.tryLock(io, .exclusive) catch |err| switch (err) {
+        error.FileLocksUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expect(supported);
+    other.unlock(io);
+
+    const probe = struct {
+        fn write(writer: *std.Io.Writer, contender: std.Io.File) !void {
+            const acquired = try contender.tryLock(testing.io, .exclusive);
+            defer if (acquired) contender.unlock(testing.io);
+            try testing.expect(!acquired);
+            try writer.writeAll("partial output");
+            try writer.flush();
+            return error.Interrupted;
+        }
+    };
+    try file.writePositionalAll(io, "previous output", 0);
+    try testing.expectError(error.Interrupted, rewriteOutput(io, file, path, true, probe.write, .{other}));
+    try testing.expect(try other.tryLock(io, .exclusive));
+    defer other.unlock(io);
+    try testing.expectEqual(@as(u64, 0), (try other.stat(io)).size);
 }
 
 test "a rejected container does not replace the previous file" {

@@ -95,12 +95,14 @@ third-party reader has seen a single-texel axis.
 The tool creates an output, checks that it is not the input, the alpha mask or
 another output already opened, and only then writes. A regular file is not
 truncated in place. The container is written to a temporary file in the same
-directory, read back, and kept only when the header parser and the encoded
-levels agree; one rename then replaces the destination. A failed check or a
-failed write leaves the previous file as it was. A symlink is written through
-the handle opened for the alias check, so the target is updated and the link
-itself stays; a rename of the link path would replace the link. A character
-device, FIFO or socket has no rename either: the same check runs first, then
+directory and read back. After the header parser confirms the encoded levels,
+the tool syncs the staged file before renaming it over the destination.
+A failed check, write, or sync leaves the previous file in place. A symlink is
+written through the handle opened for the alias check, so the target is
+updated and the link itself stays. For a regular target, an exclusive file
+lock covers truncation, the write, and any rollback of a short write. If the
+filesystem reports `FileLocksUnsupported`, the tool warns and proceeds.
+For a character device, FIFO or socket, the same check runs first, then
 the bytes are written to the open file, so `-o /dev/null` and `-o fifo` still
 receive the container and `/dev/full` reports the write failure it actually
 has. A failed write names the path and exits 5.
