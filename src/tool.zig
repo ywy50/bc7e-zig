@@ -1899,13 +1899,13 @@ pub fn run(init: std.process.Init) !void {
     const decoded = readOpenPng(init, arena, options.input, input_file) catch |err| {
         failDecode(init.io, options.input, err);
     };
+    const source_image = image.Image.init(decoded.width, decoded.height, decoded.pixels);
 
     // The alpha mask is read the same way and its handle is kept open so no
     // output can be checked against a reused inode instead of the file read.
     var alpha_file: ?std.Io.File = null;
     defer if (alpha_file) |file| file.close(init.io);
     var alpha_identity: ?FileIdentity = null;
-    var alpha_decoded: ?png.DecodedImage = null;
     if (options.alpha_from) |path| {
         refuseReservedDevice(init.io, path, true);
         const file = workDir(init.io).openFile(init.io, path, .{}) catch |err| {
@@ -1915,22 +1915,20 @@ pub fn run(init: std.process.Init) !void {
         alpha_identity = openFileIdentity(init.io, file) catch |err| {
             failRead(init.io, path, err);
         };
-        alpha_decoded = readOpenPng(init, arena, path, file) catch |err| {
+        const mask_allocator = std.heap.page_allocator;
+        const mask = readOpenPng(init, mask_allocator, path, file) catch |err| {
             failDecode(init.io, path, err);
         };
-    }
+        defer mask.deinit(mask_allocator);
 
-    const source_image = image.Image.init(decoded.width, decoded.height, decoded.pixels);
-    // Upstream applies its `-a` before the y-flip, so a mask is pasted into the
-    // source unflipped and the two are flipped together. Doing it the other way
-    // would rotate the mask against the picture.
-    if (alpha_decoded) |mask| {
+        // Upstream applies its `-a` before the y-flip, so the mask is pasted
+        // into the source unflipped and the two are flipped together.
         const covered = image.applyAlphaFrom(source_image, image.Image.init(mask.width, mask.height, mask.pixels)) catch |err| {
-            printStderr(init.io, "bc7enc: --alpha-from {f}: {s}\n", .{ displayPath(options.alpha_from.?), @errorName(err) });
+            printStderr(init.io, "bc7enc: --alpha-from {f}: {s}\n", .{ displayPath(path), @errorName(err) });
             exit(.failed);
         };
         const line = try std.fmt.allocPrint(arena, "alpha: {f} {d}x{d}, covered {d}x{d}\n", .{
-            displayPath(options.alpha_from.?),
+            displayPath(path),
             mask.width,
             mask.height,
             covered.width,
