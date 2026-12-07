@@ -201,6 +201,10 @@ to this port's: `1.000000,9.250000,21.576538` against
 - The sweep takes the same care: its listing and every picture and mask it reads
   are compared against the CSV it writes, which is created without truncation
   and emptied only after the check passes.
+- Regular unpack, report and sweep files are locked from truncation through
+  writing and any short-write cleanup. Concurrent runs opening the same file,
+  including through different links, write one complete replacement at a time.
+  A lock failure leaves the previous contents intact and exits 5.
 - The report is written after the container (and the unpacked PNG, if asked
   for), so a report that fails to write never leaves a container that was not
   written; the run exits 5 naming the report path.

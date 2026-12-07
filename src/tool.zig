@@ -818,8 +818,7 @@ fn checkContainer(
 
 /// Write `bytes` beside `dest`, accept them only when the staged file passes
 /// `checkContainer`, then rename over `dest`. `expected` is the destination's
-/// identity from the alias check; a path that now names a different file is
-/// left alone. The previous file stays in place until the rename.
+/// identity from the alias check; recheck it before renaming.
 fn publishRegularFile(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -862,9 +861,7 @@ fn publishRegularFile(
     staged_open = false;
 
     try atomic.file.sync(io);
-    if (dir.openFile(io, dest, .{})) |existing| {
-        defer existing.close(io);
-        const now = try openFileIdentity(io, existing);
+    if (regularOutputIdentity(io, dir, dest)) |now| {
         if (!FileIdentity.unchanged(expected, now)) return error.OutputChanged;
     } else |err| switch (err) {
         error.FileNotFound => {},
@@ -1088,6 +1085,20 @@ fn openFileIdentity(io: std.Io, file: std.Io.File) !FileIdentity {
         // catches an alias on one filesystem, as the non-Linux path does.
     }
     const stat = try file.stat(io);
+    return .{ .device = 0, .inode = @bitCast(stat.inode) };
+}
+
+/// Inspect the final directory entry without following a substituted symlink
+/// or waiting for a writer on a substituted FIFO.
+fn regularOutputIdentity(io: std.Io, dir: std.Io.Dir, path: []const u8) !FileIdentity {
+    if (builtin.os.tag == .linux) {
+        const file = try dir.openFile(io, path, .{ .path_only = true, .follow_symlinks = false });
+        defer file.close(io);
+        if ((try file.stat(io)).kind != .file) return error.OutputChanged;
+        return openFileIdentity(io, file);
+    }
+    const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.OutputChanged;
     return .{ .device = 0, .inode = @bitCast(stat.inode) };
 }
 
@@ -3493,6 +3504,40 @@ test "an in-place output rewrite holds the lock through rollback" {
     try testing.expectEqual(@as(u64, 0), (try other.stat(io)).size);
 }
 
+test "an in-place overwrite holds the file lock while writing" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "previous contents", 0);
+    const observer = try tmp.dir.openFile(io, "out", .{ .mode = .read_write });
+    defer observer.close(io);
+    const supported = observer.tryLock(io, .exclusive) catch |err| switch (err) {
+        error.FileLocksUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expect(supported);
+    observer.unlock(io);
+
+    const Probe = struct {
+        fn write(writer: *std.Io.Writer, test_io: std.Io, other: std.Io.File) !void {
+            const acquired = try other.tryLock(test_io, .exclusive);
+            defer if (acquired) other.unlock(test_io);
+            try testing.expect(!acquired);
+            try writer.writeAll("new");
+        }
+    };
+    try rewriteOutput(io, file, "out", true, Probe.write, .{ io, observer });
+
+    try testing.expect(try observer.tryLock(io, .exclusive));
+    observer.unlock(io);
+    var contents: [16]u8 = undefined;
+    const len = try observer.readPositionalAll(io, &contents, 0);
+    try testing.expectEqualStrings("new", contents[0..len]);
+}
+
 test "a rejected container does not replace the previous file" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -3532,6 +3577,12 @@ test "a rejected container does not replace the previous file" {
         try testing.expectEqual(@as(usize, 4), try file.readPositionalAll(io, &kept, 0));
     }
     try testing.expectEqualStrings("KEEP", &kept);
+
+    try tmp.dir.rename(dest, tmp.dir, "moved.dds", io);
+    try tmp.dir.createDir(io, dest, .default_dir);
+    try testing.expectError(error.OutputChanged, publishRegularFile(io, testing.allocator, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels));
+    try tmp.dir.deleteDir(io, dest);
+    try tmp.dir.rename("moved.dds", tmp.dir, dest, io);
 
     try publishRegularFile(io, testing.allocator, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels);
     const replaced = try tmp.dir.openFile(io, dest, .{});

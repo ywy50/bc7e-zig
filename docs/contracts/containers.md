@@ -93,21 +93,26 @@ third-party reader has seen a single-texel axis.
 ## Writing a file
 
 The tool creates an output, checks that it is not the input, the alpha mask or
-another output already opened, and only then writes. A regular file is not
-truncated in place. The container is written to a temporary file in the same
-directory and read back. After the header parser confirms the encoded levels,
-the tool syncs the staged file before renaming it over the destination.
-A failed check, write, or sync leaves the previous file in place. On POSIX,
-the temporary file's read and write mode bits are limited to the
-destination's, subject to the process umask. A symlink is written through the
-handle opened for the alias check, so the target is updated and the link
-itself stays. Renaming the link path would replace the link. For a regular
-target, an exclusive file lock covers truncation, the write, and any rollback
-of a short write. If the filesystem reports `FileLocksUnsupported`, the tool
-warns and proceeds. For a character device, FIFO or socket, the same check
-runs first, then the bytes are written to the open file, so `-o /dev/null`
-and `-o fifo` still receive the container and `/dev/full` reports the write
-failure it actually has. A failed write names the path and exits 5.
+another output already opened, and only then writes. For a regular destination
+entry, the tool writes the container to a temporary file in the same directory
+and reads it back. After the header parser confirms the encoded levels, the
+tool syncs the staged file and checks the destination again before renaming.
+It reports `OutputChanged` if the path now names a different file or a
+non-regular entry. If the path is gone, the rename publishes the staged file
+there. A failed check, write, or sync leaves the previous file in place. On
+POSIX, the temporary file's read and write mode bits are limited to the
+destination's, subject to the process umask.
+
+A symlink is written through the handle opened for the alias check, so the
+target is updated and the link itself stays. For a regular target, an
+exclusive file lock covers truncation, the write, and any rollback of a short
+write so concurrent runs that reach the same target through different links
+cannot mix their bytes. If the filesystem reports `FileLocksUnsupported`,
+the tool warns and proceeds. Other lock errors fail before truncation.
+The tool writes character devices, FIFOs and sockets through their open
+handles after validating the container. `-o /dev/null` and `-o fifo` receive
+the container, and `/dev/full` reports its write failure. A failed write names
+the path and exits 5.
 
 ## What a reader may rely on
 
