@@ -522,9 +522,9 @@ mismatch names the seed and can be repeated.
 image — RGBA at 8 and 16 bits, RGB, grey at 8 and 16 bits, grey+alpha, palette
 with transparency, interlaced, palette plus interlaced, 1-bit, 4-bit grey and a
 7×5 version — and compares this port's decode with ImageMagick's RGBA output
-byte for byte. It then does the same for all twenty-one decodable committed
-fixtures, so the tRNS, Adam7 and low-bit-depth cases have an independent
-oracle; 33 files in total.
+byte for byte after rounding its 16-bit samples to 8 bits. It then does the
+same for all twenty-one decodable committed fixtures, so the tRNS, Adam7 and
+low-bit-depth cases have an independent oracle across 33 files in total.
 
 ```bash
 tools/compare-png.sh

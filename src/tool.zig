@@ -824,13 +824,13 @@ fn publishRegularFile(
     var atomic = try dir.createFileAtomic(io, dest, .{ .replace = true });
     defer atomic.deinit(io);
     try atomic.file.writePositionalAll(io, bytes, 0);
-    const size = (try atomic.file.stat(io)).size;
-    if (size != bytes.len) return error.LengthMismatch;
     if (!atomic.file_exists) return error.LengthMismatch;
     const tmp_name = std.fmt.hex(atomic.file_basename_hex);
     const staged = try atomic.dir.openFile(io, &tmp_name, .{});
     var staged_open = true;
     defer if (staged_open) staged.close(io);
+    // On Windows the write-only atomic handle cannot query file attributes.
+    if ((try staged.stat(io)).size != bytes.len) return error.LengthMismatch;
     const readback = try allocator.alloc(u8, bytes.len);
     defer allocator.free(readback);
     const got = try staged.readPositionalAll(io, readback, 0);

@@ -8,7 +8,7 @@
 # every decodable committed fixture is compared as well. Both decoders produce
 # RGBA8 and the bytes must match. It needs ImageMagick and is not part of
 # `zig build test`.
-set -eu
+set -euo pipefail
 
 # A set CDPATH makes cd print the directory, which this assignment would keep.
 root=$(cd "$(dirname "$0")/.." >/dev/null && pwd)
@@ -38,7 +38,12 @@ fail=0
 check_file() {
     file=$1
     name=$(basename "$file")
-    magick "$file" -depth 8 rgba:"$work/imagemagick.rgba" 2>/dev/null
+    magick "$file" -depth 16 -endian MSB rgba:"$work/imagemagick.rgba16" 2>/dev/null
+    # Read the oracle's full samples so its 8-bit export rounding cannot
+    # make the comparison depend on the ImageMagick version.
+    od -An -v -tu1 "$work/imagemagick.rgba16" |
+        LC_ALL=C awk '{ for (i = 1; i <= NF; i += 2) printf "%c", int(($i * 256 + $(i + 1) + 128) / 257) }' \
+        >"$work/imagemagick.rgba"
     zig-out/bin/raw-png "$file" "$work/ours.rgba" 2>/dev/null
     if cmp -s "$work/imagemagick.rgba" "$work/ours.rgba"; then
         echo "OK   $name"

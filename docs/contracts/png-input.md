@@ -66,8 +66,8 @@ them; the tests and `tools/compare-png.sh` decide which.
   encode to the original's bytes while an 8-bit one does. On a 64x64 16-bit
   gradient at preset 6, 448 of 4,096 BC7 payload bytes differ
   ([report](../reports/2026-12-07-port-review.md)). The 16-bit unit fixtures
-  in `src/png.zig` and `tools/compare-png.sh`, whose oracle is ImageMagick's
-  rounding, pin the conversion.
+  in `src/png.zig` pin the conversion. `tools/compare-png.sh` independently
+  decodes with ImageMagick at 16-bit depth and rounds the exported samples.
 - Rows come back top-down: row 0 is the file's first row. The tool's
   `--flip-y` reverses them before encoding for a bottom-up source; the reader
   itself never flips.
