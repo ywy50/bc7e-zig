@@ -63,6 +63,8 @@ fi
 want=0
 for preset in ${PRESETS:-ultrafast veryfast fast basic slow veryslow slowest}; do
     want=$((want + 1))
+    # Each timed run must leave its own container, even if the encoder exits 0.
+    rm -f "$out/out.ktx2"
     # The monotonic clock measures elapsed time. POSIX time -p supplies
     # the user and system CPU times on both GNU and BSD.
     start_ns=$("$clock_bin") || start_ns=
@@ -77,6 +79,10 @@ for preset in ${PRESETS:-ultrafast veryfast fast basic slow veryslow slowest}; d
         "$picture" -o "$out/out.ktx2" >"$out/line"
     # Stop before the report run. That second encode is untimed on purpose.
     end_ns=$("$clock_bin") || end_ns=
+    if [ ! -s "$out/out.ktx2" ]; then
+        echo "bench-presets: $preset produced no container for $picture; this time decides nothing" >&2
+        exit 1
+    fi
     case "$end_ns" in
         ''|*[!0-9]*)
             echo "bench-presets: $preset clock read failed; this time decides nothing" >&2

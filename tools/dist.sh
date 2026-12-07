@@ -133,10 +133,17 @@ build_archive() (
         command -v file >/dev/null 2>&1 || { echo "dist: 'file' is needed to check the binary is static" >&2; exit 1; }
         # -b: the path is in the default output, so a directory named
         # "dynamically" would look like a dynamically linked binary.
-        if file -b "$bin" | grep -q dynamically; then
+        linkage=$(file -b "$bin") || {
+            status=$?
+            echo "dist: cannot check linkage of $bin" >&2
+            exit "$status"
+        }
+        case "$linkage" in
+        *dynamically*)
             echo "dist: $bin is dynamically linked; Linux releases are static" >&2
             exit 1
-        fi
+            ;;
+        esac
         ;;
     esac
 
@@ -149,7 +156,12 @@ build_archive() (
     "$(uname -m | sed s/arm64/aarch64/)-macos") [ "$(uname -s)" = Darwin ] && runner="env" ;;
     esac
     if [ -n "$runner" ]; then
-        reported=$(WINEDEBUG=-all "$runner" "$bin" --version | tr -d '\r')
+        reported=$(WINEDEBUG=-all "$runner" "$bin" --version) || {
+            status=$?
+            echo "dist: cannot read the version from the $target binary" >&2
+            exit "$status"
+        }
+        reported=$(printf '%s' "$reported" | tr -d '\r')
         [ "$reported" = "$version" ] || {
             echo "dist: the $target binary reports '$reported', build.zig.zon says $version" >&2
             exit 1
@@ -180,26 +192,37 @@ build_archive() (
     find "$stage" -type f -exec chmod 644 {} +
     chmod 755 "$stage/$exe"
 
+    # Keep a previous archive and checksum until both replacements are ready.
+    # Stage them on the destination filesystem so publication uses renames.
+    publish=$(mktemp -d "$out/.$name.XXXXXX")
+    trap 'rm -rf "$work" "$publish"' EXIT
+
     case "$target" in
     *-windows)
-        rm -f "$out/$archive"
         # zip records local time and readdir order. Touch above fixed the times;
         # the list is sorted, and TZ=UTC makes the DOS timestamp follow the epoch
         # rather than the host's zone. An empty list is a failed stage.
         (cd "$out" && find "$name" -print >"$work/zip-list")
         LC_ALL=C sort -o "$work/zip-list" "$work/zip-list"
         [ -s "$work/zip-list" ]
-        (cd "$out" && TZ=UTC zip -q -X -@ "$archive" <"$work/zip-list")
+        (cd "$out" && TZ=UTC zip -q -X -@ "$publish/$archive" <"$work/zip-list")
         ;;
     *)
-        rm -f "$out/$archive"
         LC_ALL=C TZ=UTC tar -C "$out" --format=ustar --sort=name --mtime="@$epoch" \
             --owner=0 --group=0 --numeric-owner \
             -cf "$work/archive.tar" "$name"
-        gzip -n -c "$work/archive.tar" >"$out/$archive"
+        gzip -n -c "$work/archive.tar" >"$publish/$archive"
         ;;
     esac
-    (cd "$out" && sha256sum "$archive" >"$archive.sha256" && cat "$archive.sha256")
+    (cd "$publish" && sha256sum "$archive" >"$archive.sha256")
+    for member in "$archive" "$archive.sha256"; do
+        if [ -d "$out/$member" ]; then
+            echo "dist: cannot replace $out/$member: it is a directory" >&2
+            exit 1
+        fi
+    done
+    mv -f "$publish/$archive" "$publish/$archive.sha256" "$out/"
+    cat "$out/$archive.sha256"
 )
 
 set --

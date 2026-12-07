@@ -56,11 +56,22 @@ FORMATS = {
 
 
 def read_dds(path: str, level: int = 0):
-    data = open(path, "rb").read()
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read()
+    except OSError as error:
+        sys.exit(f"decode-outside: cannot read {path}: {error}")
     if data[:4] != b"DDS " or data[84:88] != b"DX10":
         sys.exit(f"decode-outside: {path} is not a DX10 DDS")
+    header_size = 148
+    if len(data) < header_size:
+        sys.exit(f"decode-outside: {path} has a truncated DX10 DDS header ({len(data)} of {header_size} bytes)")
     height, width = struct.unpack_from("<2I", data, 12)
+    if width == 0 or height == 0:
+        sys.exit(f"decode-outside: {path} has invalid dimensions {width}x{height}")
     levels = max(1, struct.unpack_from("<I", data, 28)[0])
+    if levels > max(width, height).bit_length():
+        sys.exit(f"decode-outside: {path} declares {levels} mip levels for {width}x{height}")
     dxgi = struct.unpack_from("<I", data, 128)[0]
     if dxgi not in FORMATS:
         sys.exit(f"decode-outside: {path} has DXGI format {dxgi}, which this script does not decode")
@@ -68,11 +79,14 @@ def read_dds(path: str, level: int = 0):
         sys.exit(f"decode-outside: {path} has {levels} level(s), not a level {level}")
     name, block_bytes, channels, gl_format = FORMATS[dxgi]
     # A DDS stores its levels largest first, each halved and never below one.
-    offset = 148
+    offset = header_size
     for _ in range(level):
         offset += ((width + 3) // 4) * ((height + 3) // 4) * block_bytes
         width, height = max(1, width // 2), max(1, height // 2)
     size = ((width + 3) // 4) * ((height + 3) // 4) * block_bytes
+    if len(data) < offset + size:
+        available = max(0, len(data) - offset)
+        sys.exit(f"decode-outside: {path} has a truncated level {level} ({available} of {size} bytes)")
     return name, width, height, channels, gl_format, data[offset : offset + size]
 
 
