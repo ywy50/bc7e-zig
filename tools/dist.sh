@@ -95,6 +95,21 @@ all) selected=$targets ;;
     ;;
 esac
 
+epoch=${SOURCE_DATE_EPOCH:-0}
+case "$epoch" in
+*[!0-9]*) echo "dist: SOURCE_DATE_EPOCH must be seconds since 1970" >&2; exit 1 ;;
+esac
+case "$target" in
+all | *-windows)
+    # ZIP rounds to two-second steps. The following second would round
+    # into 2108 and wrap the DOS date back to 1980.
+    [ "$epoch" -le 4354819198 ] 2>/dev/null || {
+        echo "dist: SOURCE_DATE_EPOCH is too late for Windows ZIP (maximum 2107-12-31 23:59:58 UTC)" >&2
+        exit 1
+    }
+    ;;
+esac
+
 preflight "$target"
 version=$(sed -n 's/^ *\.version = "\([^"]*\)",.*/\1/p' "$root/build.zig.zon" | head -1)
 [ -n "$version" ] || { echo "dist: no .version in build.zig.zon" >&2; exit 1; }
@@ -161,10 +176,6 @@ build_archive() (
     # or ctime headers (pax would store the clock). gzip of a pipe-less file
     # with -n stores no name and no timestamp. Zip cannot represent dates
     # before 1980, so an epoch of 0 is stored as 1980-01-01, still stably.
-    epoch=${SOURCE_DATE_EPOCH:-0}
-    case "$epoch" in
-    *[!0-9]*) echo "dist: SOURCE_DATE_EPOCH must be seconds since 1970" >&2; exit 1 ;;
-    esac
     find "$stage" -exec touch -d "@$epoch" {} +
     find "$stage" -type d -exec chmod 755 {} +
     find "$stage" -type f -exec chmod 644 {} +

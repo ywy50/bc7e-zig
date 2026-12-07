@@ -16,34 +16,12 @@ cd "$root"
 . "$root/tools/im-compat.sh"
 # shellcheck source=tools/monotonic-ns.sh
 . "$root/tools/monotonic-ns.sh"
-# The sample is nanoseconds. The monotonic reader is preferred: the wall
-# clock steps forward under NTP or `date -s`, and the fastest-of-three rule
-# then keeps a slower run. GNU date is the fallback where it prints
-# nanoseconds; BSD date prints "%N" literally, so that run uses perl.
-# A backwards step on the fallback is rejected below.
 clock_dir=$(mktemp -d)
 trap 'rm -rf "$clock_dir"' EXIT
-clock_bin=
-if clock_bin=$(build_monotonic_ns "$clock_dir"); then
-    now_ns() { "$clock_bin"; }
-elif date +%s%N | grep -Eq '^[0-9]+$'; then
-    clock_bin=
-    now_ns() { date +%s%N; }
-else
-    clock_bin=
-    command -v perl >/dev/null 2>&1 || {
-        echo "bench: need a C compiler, GNU date, or perl for a nanosecond clock" >&2
-        exit 1
-    }
-    now_ns() { perl -MTime::HiRes=time -e 'printf "%.0f\n", time()*1e9'; }
+if ! clock_bin=$(build_monotonic_ns "$clock_dir"); then
+    echo "bench: need cc or zig cc and a working monotonic clock; not recording times" >&2
+    exit 1
 fi
-clock_sample=$(now_ns) || clock_sample=
-case "$clock_sample" in
-    ''|*[!0-9]*)
-        echo "bench: need a C compiler, GNU date, or perl for a nanosecond clock" >&2
-        exit 1
-        ;;
-esac
 zig build raw-bc7 -Doptimize=ReleaseFast
 [ -x zig-out/reference/bc7enc ] || tools/build-reference.sh >/dev/null
 
@@ -93,12 +71,12 @@ ms() {
     shift
     local best=999999999 start end elapsed produced bytes
     for _ in 1 2 3; do
-        start=$(now_ns)
+        start=$("$clock_bin") || start=
         "$@" >/dev/null 2>&1 || {
             echo "bench: command failed; not recording a time" >&2
             return 1
         }
-        end=$(now_ns)
+        end=$("$clock_bin") || end=
         case "$start" in
             ''|*[!0-9]*)
                 echo "bench: clock read failed; this time decides nothing" >&2
@@ -122,9 +100,7 @@ ms() {
             return 1
         fi
         elapsed=$(( (end - start) / 1000000 ))
-        # The wall-clock fallback can step backwards. A negative sample is
-        # less than every real one, so it would be kept as the fastest. The
-        # monotonic reader does not step; this rejects the fallback.
+        # A negative sample signals a broken reader and would win every run.
         if [ "$elapsed" -lt 0 ]; then
             echo "bench: clock went backwards; not recording a time" >&2
             return 1

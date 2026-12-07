@@ -146,6 +146,10 @@ zig-out/bin/psnr --format bc7 --level 2 level2.rgba 32 32 texture.dds
 
 ## Measure speed
 
+Both timing scripts require `cc` or `zig cc` to build a monotonic clock
+reader. They stop before timing if the reader is unavailable, since a
+wall-clock correction can distort elapsed time.
+
 `tools/bench.sh` prints a row for presets 0, 3 and 6 (ultrafast, basic and
 slowest), which bracket the range: the port at one thread and at 32 threads,
 then the SSE2 and AVX2 references the same way. The 32 is fixed, whatever the

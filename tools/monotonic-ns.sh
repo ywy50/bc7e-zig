@@ -9,7 +9,7 @@
 # fast as `date`.
 #
 # build_monotonic_ns DIR prints the executable path, or returns 1 when no
-# compiler is available or the binary is not a monotonic clock. DIR is
+# compiler is available or the reader fails its first clock read. DIR is
 # removed by the caller.
 
 build_monotonic_ns() {
@@ -17,7 +17,7 @@ build_monotonic_ns() {
     local src="$dir/now-ns.c"
     local dest="$dir/now-ns"
     local built=0
-    local sample real_s
+    local sample
     cat >"$src" <<'EOF'
 #define _POSIX_C_SOURCE 199309L
 #include <time.h>
@@ -47,12 +47,5 @@ EOF
     case "$sample" in
         ''|*[!0-9]*) return 1 ;;
     esac
-    # Within a day of `date +%s` means this binary read the wall clock.
-    # Time since boot is not that close unless the machine booted in 1970.
-    real_s=$(date +%s 2>/dev/null) || real_s=
-    if [ -n "$real_s" ] && [ $((real_s - sample / 1000000000)) -lt 86400 ]; then
-        rm -f "$dest"
-        return 1
-    fi
     printf '%s\n' "$dest"
 }
