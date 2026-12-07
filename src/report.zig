@@ -422,12 +422,14 @@ test "an allocator failure while deflating is OutOfMemory" {
 test "a format's report masks the channels it does not carry" {
     var a: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
     var b: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
-    a[0][0] = 255; // one red error, everything else exact
+    // Distinct errors make substituting any channel change the pooled score.
+    a[0] = .{ 255, 51, 85, 238 };
     const m = metrics(&a, &b);
+    const red_psnr = 12.041199826559248;
+    const rg_psnr = 14.881166390211256;
 
-    // Pooling only red gives the single-channel figure, not the 3x pooled one.
-    try testing.expectApproxEqAbs(10.0 * std.math.log10(16.0), psnrChannels(m, carriedChannels(.bc4)).?, 1e-9);
-    try testing.expectApproxEqAbs(10.0 * std.math.log10(16.0 * 2.0), psnrChannels(m, carriedChannels(.bc5)).?, 1e-9);
+    try testing.expectApproxEqAbs(red_psnr, psnrChannels(m, carriedChannels(.bc4)).?, 1e-9);
+    try testing.expectApproxEqAbs(rg_psnr, psnrChannels(m, carriedChannels(.bc5)).?, 1e-9);
     // The four-channel format pools all four, which is the report's rgba row;
     // its rgb row is the three-channel figure the metric already carries.
     try testing.expectApproxEqAbs(m.psnr_rgba, psnrChannels(m, carriedChannels(.bc7)).?, 1e-9);
@@ -436,8 +438,8 @@ test "a format's report masks the channels it does not carry" {
     // RGBA figure, or the three-channel one for BC4, still passes the checks
     // above.
     try testing.expectApproxEqAbs(m.psnr_rgb, pooledColourPsnr(m, carriedChannels(.bc7)), 1e-9);
-    try testing.expectApproxEqAbs(10.0 * std.math.log10(16.0), pooledColourPsnr(m, carriedChannels(.bc4)), 1e-9);
-    try testing.expectApproxEqAbs(10.0 * std.math.log10(32.0), pooledColourPsnr(m, carriedChannels(.bc5)), 1e-9);
+    try testing.expectApproxEqAbs(red_psnr, pooledColourPsnr(m, carriedChannels(.bc4)), 1e-9);
+    try testing.expectApproxEqAbs(rg_psnr, pooledColourPsnr(m, carriedChannels(.bc5)), 1e-9);
     try testing.expectEqualSlices(bool, &carriedChannels(.bc4), &[_]bool{ true, false, false, false });
     try testing.expectEqualSlices(bool, &carriedChannels(.bc5), &[_]bool{ true, true, false, false });
     try testing.expectEqualStrings("r", carriedName(carriedChannels(.bc4)));
@@ -451,11 +453,8 @@ test "a format's report masks the channels it does not carry" {
     const text = out.written();
     try testing.expect(std.mem.indexOf(u8, text, "  g              -         -         -") != null);
     try testing.expect(std.mem.indexOf(u8, text, "  rgb            -         -         -") != null);
-    // The rgba row is dashes. Matching the substring "rgba" would also pass if
-    // that row printed a pooled figure, and "psnr per bit   r" is a prefix of
-    // "psnr per bit   rgba".
     try testing.expect(std.mem.indexOf(u8, text, "  rgba           -         -         -") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  psnr per bit   r ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  psnr per bit   r   30103.0\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "psnr per bit   rgba") == null);
     try testing.expect(std.mem.indexOf(u8, text, "  r        255.000") != null);
 
@@ -465,30 +464,21 @@ test "a format's report masks the channels it does not carry" {
     const text5 = out5.written();
     try testing.expect(std.mem.indexOf(u8, text5, "  b              -         -         -") != null);
     try testing.expect(std.mem.indexOf(u8, text5, "  rgba           -         -         -") != null);
-    try testing.expect(std.mem.indexOf(u8, text5, "\n  psnr per bit   rg ") != null);
+    try testing.expect(std.mem.indexOf(u8, text5, "\n  psnr per bit   rg   37202.9\n") != null);
     try testing.expect(std.mem.indexOf(u8, text5, "psnr per bit   rgba") == null);
     try testing.expect(std.mem.indexOf(u8, text5, "  r        255.000") != null);
 
-    // The four-channel rows are numbers, and each names its own figure: red's
-    // 12.041 dB, RGB's 16.812 dB, RGBA's 18.062 dB. The BC4 and BC5 reports
-    // above never take this branch, so a swapped pair or a dash in place of
-    // the number would still pass.
+    // BC7 prints both the RGB and RGBA scores.
     var out7 = std.Io.Writer.Allocating.init(testing.allocator);
     defer out7.deinit();
     try write(&out7.writer, "a.png", 4, 4, 16, "bc7", carriedChannels(.bc7), 1, 1, 8, 8, m, null);
     const text7 = out7.written();
     try testing.expect(std.mem.indexOf(u8, text7, "  r        255.000    63.750    12.041") != null);
-    try testing.expect(std.mem.indexOf(u8, text7, "  g          0.000     0.000       inf") != null);
-    try testing.expect(std.mem.indexOf(u8, text7, "  rgb            -         -    16.812") != null);
-    try testing.expect(std.mem.indexOf(u8, text7, "  rgba           -         -    18.062") != null);
+    try testing.expect(std.mem.indexOf(u8, text7, "  g         51.000    12.750    26.021") != null);
+    try testing.expect(std.mem.indexOf(u8, text7, "  rgb            -         -    16.201") != null);
+    try testing.expect(std.mem.indexOf(u8, text7, "  rgba           -         -    17.434") != null);
     try testing.expect(std.mem.indexOf(u8, text7, "  rgb            -         -         -") == null);
-    const bits_per_texel = 8.0 * 8.0 / 16.0;
-    var per_buf: [96]u8 = undefined;
-    const per_line = std.fmt.bufPrint(&per_buf, "\n  psnr per bit   rgb {d:>9.1}   rgba {d:>9.1}\n", .{
-        m.psnr_rgb / bits_per_texel * 10000.0,
-        m.psnr_rgba / bits_per_texel * 10000.0,
-    }) catch unreachable;
-    try testing.expect(std.mem.indexOf(u8, text7, per_line) != null);
+    try testing.expect(std.mem.indexOf(u8, text7, "\n  psnr per bit   rgb   40503.1   rgba   43584.7\n") != null);
 }
 
 test "a line break in the input path stays on the input line" {

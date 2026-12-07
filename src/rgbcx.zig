@@ -3336,14 +3336,18 @@ test "an encoder called before init builds the ideal tables itself" {
     // which is not worth reproducing. The documented behaviour is a build with
     // the ideal approximation, and the encoder retries the table build only
     // while nothing has been initialised.
-    var pixels: [16][4]u8 = undefined;
-    for (&pixels, 0..) |*p, i| p.* = .{ @intCast(i * 17), @intCast(255 - i * 13), @intCast((i * 37) % 256), 255 };
+    const pixels: [16][4]u8 = @splat(.{ 11, 0, 0, 255 });
 
     init(.ideal);
     const expected = encodeBc1(18, &pixels, false, false);
-
-    @atomicStore(bool, &g_initialized, false, .monotonic);
     defer init(.ideal);
+
+    // This colour selects different endpoints with NVIDIA's approximation.
+    // Leave those tables in place so skipping the rebuild changes the block.
+    init(.nvidia);
+    const stale = encodeBc1(18, &pixels, false, false);
+    try std.testing.expect(!std.mem.eql(u8, &expected, &stale));
+    @atomicStore(bool, &g_initialized, false, .monotonic);
     try std.testing.expectEqualSlices(u8, &expected, &encodeBc1(18, &pixels, false, false));
 }
 

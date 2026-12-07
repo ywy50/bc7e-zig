@@ -776,6 +776,10 @@ test "a KTX2 is read from its level 0 index entry, which is stored last" {
     const short = out.written()[0 .. bc7enc.ktx2.header_size + 8];
     try testing.expectError(error.Truncated, levelPayload(short, .bc7, 8, 8));
 
+    // Level 0 starts inside the file, but its final byte is missing.
+    const short_payload = out.written()[0 .. out.written().len - 1];
+    try testing.expectError(error.Truncated, levelPayload(short_payload, .bc7, 8, 8));
+
     // A level index that points past the end, with a length that matches, is
     // refused without adding the two.
     const crafted = try testing.allocator.dupe(u8, out.written());
@@ -797,6 +801,15 @@ test "a KTX2 is read from its level 0 index entry, which is stored last" {
     const offset = std.mem.readInt(u64, out.written()[bc7enc.ktx2.header_size..][0..8], .little);
     std.mem.writeInt(u64, crafted[bc7enc.ktx2.header_size..][0..8], offset - 8, .little);
     try testing.expectError(error.BadOffset, levelPayload(crafted, .bc7, 8, 8));
+
+    @memcpy(crafted, out.written());
+    const entry = crafted[bc7enc.ktx2.header_size..][0..bc7enc.ktx2.level_index_size];
+    // The uncompressed length must agree with the stored length, and even
+    // two matching lengths must describe the full 8x8 BC7 payload.
+    std.mem.writeInt(u64, entry[16..24], level0.len - 1, .little);
+    try testing.expectError(error.LengthMismatch, levelPayload(crafted, .bc7, 8, 8));
+    std.mem.writeInt(u64, entry[8..16], level0.len - 1, .little);
+    try testing.expectError(error.LengthMismatch, levelPayload(crafted, .bc7, 8, 8));
 }
 
 /// A file this tool will measure: a four-level BC7 chain in DX10 or KTX2, or

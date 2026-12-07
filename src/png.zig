@@ -737,28 +737,34 @@ test "a short PNG stream leaves undecoded texels untouched" {
 
 test "a picture past 4 GiB of RGBA is refused before allocation" {
     const allocator = std.testing.allocator;
-    // 65536x16385 is 2^30 + 65536 texels, inside the per-axis bound and just
-    // past the byte cap. The IDAT is exactly long enough for the expansion
-    // check, so the refusal is OutOfMemory and the buffer is not allocated.
+    // Keep both headers inside the per-axis and IDAT expansion bounds.
     const width: u32 = 1 << 16;
-    const height: u32 = (1 << 14) + 1;
-    const pixel_count: usize = @as(usize, width) * height;
-    const idat_len = pixel_count / 16384;
+    const at_limit: u32 = 1 << 14;
+    const over_limit = at_limit + 1;
+    const idat_len = @as(usize, width) * over_limit / 16384;
     const idat = try allocator.alloc(u8, idat_len);
     defer allocator.free(idat);
     @memset(idat, 0);
+    idat[0..2].* = .{ 0x78, 0x01 }; // Valid zlib header, checked before allocation.
 
-    var ihdr = oneTexelGreyHeader();
-    std.mem.writeInt(u32, ihdr[0..4], width, .big);
-    std.mem.writeInt(u32, ihdr[4..8], height, .big);
     const signature = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
-    var out = std.Io.Writer.Allocating.init(allocator);
-    defer out.deinit();
-    try out.writer.writeAll(&signature);
-    try writeChunk(&out.writer, "IHDR", &ihdr);
-    try writeChunk(&out.writer, "IDAT", idat);
-    try writeChunk(&out.writer, "IEND", "");
-    try std.testing.expectError(error.OutOfMemory, decode(allocator, out.written()));
+    for ([_]u32{ at_limit, over_limit }) |height| {
+        var ihdr = oneTexelGreyHeader();
+        std.mem.writeInt(u32, ihdr[0..4], width, .big);
+        std.mem.writeInt(u32, ihdr[4..8], height, .big);
+        var out = std.Io.Writer.Allocating.init(allocator);
+        defer out.deinit();
+        try out.writer.writeAll(&signature);
+        try writeChunk(&out.writer, "IHDR", &ihdr);
+        try writeChunk(&out.writer, "IDAT", idat);
+        try writeChunk(&out.writer, "IEND", "");
+
+        // At 4 GiB the allocator causes OutOfMemory. Above 4 GiB the cap must
+        // return the same error without asking the allocator for pixels.
+        var pixels = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, decode(pixels.allocator(), out.written()));
+        try std.testing.expectEqual(height == at_limit, pixels.has_induced_failure);
+    }
 }
 
 test "malformed PNGs are rejected with the specific error" {
@@ -1009,6 +1015,7 @@ test "compressing into a fixed buffer reports an allocator failure as OutOfMemor
             break;
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), out.buffered().len);
             saw_oom = true;
         }
     }
