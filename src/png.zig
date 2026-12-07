@@ -313,6 +313,22 @@ fn validChunkType(name: []const u8) bool {
     return (name[2] & 0x20) == 0;
 }
 
+/// Join the payloads of a validated run of consecutive IDAT chunks.
+fn joinIdat(allocator: std.mem.Allocator, chunks: []const u8, length: usize) ![]const u8 {
+    if (chunks.len == 12 + length) return chunks[8..][0..length];
+
+    const joined = try allocator.alloc(u8, length);
+    var rest = chunks;
+    var written: usize = 0;
+    while (rest.len != 0) {
+        const size = readBe32(rest);
+        @memcpy(joined[written..][0..size], rest[8..][0..size]);
+        written += size;
+        rest = rest[12 + size ..];
+    }
+    return joined;
+}
+
 /// Decode a PNG file to RGBA8. Caller owns `DecodedImage.pixels`.
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     if (bytes.len < 8 or !std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return error.NotPng;
@@ -337,10 +353,9 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     const temp = scratch.allocator();
     var trns: []const u8 = &.{};
 
-    var idat = std.array_list.Managed(u8).init(temp);
-    defer idat.deinit();
-    var idat_parts: usize = 0;
-    var only_idat: []const u8 = &.{};
+    var idat_start: usize = 0;
+    var idat_end: usize = 0;
+    var idat_len: usize = 0;
     var seen_iend = false;
     var seen_idat = false;
     var idat_closed = false;
@@ -408,18 +423,10 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
             trns = try temp.dupe(u8, data);
         } else if (std.mem.eql(u8, chunk_type, "IDAT")) {
             if (idat_closed) return error.BadChunkOrder;
+            if (!seen_idat) idat_start = pos - 12 - length;
             seen_idat = true;
-            // One IDAT is already contiguous in the file. A second chunk is
-            // what forces the copy.
-            idat_parts += 1;
-            if (idat_parts == 1) {
-                only_idat = data;
-            } else if (idat_parts == 2) {
-                try idat.appendSlice(only_idat);
-                try idat.appendSlice(data);
-            } else {
-                try idat.appendSlice(data);
-            }
+            idat_end = pos;
+            idat_len += length;
         } else if (std.mem.eql(u8, chunk_type, "IEND")) {
             if (length != 0) return error.BadChunk;
             seen_iend = true;
@@ -437,9 +444,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     if (!seen_iend) return error.MissingChunk;
     if (color_type == .palette and !have_palette) return error.MissingChunk;
     if (color_type == .palette and palette_len > (@as(usize, 1) << @intCast(depth))) return error.BadPalette;
-    if (idat_parts == 0) return error.MissingChunk;
-    const compressed: []const u8 = if (idat_parts == 1) only_idat else idat.items;
-    if (compressed.len == 0) return error.MissingChunk;
+    if (idat_len == 0) return error.MissingChunk;
 
     const expected = expectedRawSize(width, height, color_type, depth, interlaced);
     // Reject an RGBA allocation larger than this IDAT could possibly fill.
@@ -451,9 +456,11 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     // committing the buffer. An IDAT of 2^50 bytes or more makes that product
     // not fit in usize; the byte cap below still applies.
     const pixel_count = std.math.mul(usize, width, height) catch return error.BadHeader;
-    const max_pixels = std.math.mul(usize, compressed.len, 16384) catch std.math.maxInt(usize);
+    const max_pixels = std.math.mul(usize, idat_len, 16384) catch std.math.maxInt(usize);
     if (pixel_count > max_pixels) return error.InvalidData;
     if (pixel_count > max_pixel_count) return error.OutOfMemory;
+
+    const compressed = try joinIdat(temp, bytes[idat_start..idat_end], idat_len);
 
     // The inflater checks CMF but ignores the flag byte. A zlib header must
     // be divisible by 31, and PNG does not allow a preset dictionary.
@@ -557,6 +564,28 @@ test "PNG fixtures decode to the expected RGBA8" {
 test "a file that is not a PNG is rejected" {
     try std.testing.expectError(error.NotPng, decode(std.testing.allocator, "not a png"));
     try std.testing.expectError(error.BadHeader, decode(std.testing.allocator, "\x89PNG\r\n\x1a\nshort"));
+}
+
+test "a zlib stream split across IDAT chunks decodes with empty chunks" {
+    const allocator = std.testing.allocator;
+    const base = @embedFile("png/fixtures/rgba8_5x4.png");
+    const idat_start = std.mem.indexOf(u8, base, "IDAT").? - 4;
+    const length = readBe32(base[idat_start..]);
+    const data = base[idat_start + 8 ..][0..length];
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+
+    try out.writer.writeAll(base[0..idat_start]);
+    try writeChunk(&out.writer, "IDAT", "");
+    try writeChunk(&out.writer, "IDAT", data[0..1]);
+    try writeChunk(&out.writer, "IDAT", "");
+    try writeChunk(&out.writer, "IDAT", data[1..]);
+    try writeChunk(&out.writer, "IDAT", "");
+    try out.writer.writeAll(base[idat_start + 12 + length ..]);
+
+    const decoded = try decode(allocator, out.written());
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, @embedFile("png/fixtures/rgba8_5x4.rgba"), std.mem.sliceAsBytes(decoded.pixels));
 }
 
 test "compressed data past the end of the zlib stream is rejected" {

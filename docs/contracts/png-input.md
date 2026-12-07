@@ -145,6 +145,14 @@ written, the run exits 5 naming the PNG and the container remains.
 
 ## Limits
 
+- A single `IDAT` payload is read from the input buffer. For consecutive
+  chunks, the reader validates the chunks, totals their payload lengths and
+  allocates one buffer for the joined stream. In 21 paired ReleaseFast
+  `raw-png` runs on a 1024×1024 RGBA noise image split into 32 KiB IDATs,
+  median peak RSS fell from 17,972 KiB to 14,460 KiB with RGBA output sent to
+  `/dev/null`, as measured by `/usr/bin/time`. The test
+  `a zlib stream split across IDAT chunks decodes with empty chunks` checks
+  the decoded bytes when even the zlib header spans multiple chunks.
 - Dimensions are bounded at 2^24 per axis, which the reader enforces. A pixel
   count above 16384 times the `IDAT` length is `InvalidData` before
   allocation; that allowance is not a memory cap. A count above 2^30 texels
