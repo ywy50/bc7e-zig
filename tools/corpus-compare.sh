@@ -144,7 +144,12 @@ SIZE
     rdo_size=$(payload "$work/rdo.dds" | zstd -19 -c | wc -c)
     same=no
     if payload "$work/rdo.dds" | cmp -s - <(payload "$work/rdo-ref.dds"); then same=yes; fi
-    rdo_rows="$rdo_rows| $name | $(payload "$work/plain.dds" | wc -c) | $plain_size | $rdo_size | $(awk -v a="$plain_size" -v b="$rdo_size" 'BEGIN { printf "%.1f%%", (a - b) * 100 / a }') | $(rgba_psnr "$work/src.rgba" "$w" "$h" "$work/plain.dds") | $(rgba_psnr "$work/src.rgba" "$w" "$h" "$work/rdo.dds") | $same |
+    # A combined assignment only returns the last substitution's status.
+    payload_bytes=$(payload "$work/plain.dds" | wc -c)
+    saved=$(awk -v a="$plain_size" -v b="$rdo_size" 'BEGIN { printf "%.1f%%", (a - b) * 100 / a }')
+    plain_psnr=$(rgba_psnr "$work/src.rgba" "$w" "$h" "$work/plain.dds")
+    rdo_psnr=$(rgba_psnr "$work/src.rgba" "$w" "$h" "$work/rdo.dds")
+    rdo_rows="$rdo_rows| $name | $payload_bytes | $plain_size | $rdo_size | $saved | $plain_psnr | $rdo_psnr | $same |
 "
 
     # Decoders that are not the tool's own.
