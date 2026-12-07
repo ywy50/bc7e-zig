@@ -251,6 +251,7 @@ const CellTexels = struct {
     y: F16 = undefined,
     cr: F16 = undefined,
     cb: F16 = undefined,
+    sum_is_exact: bool,
 };
 
 fn fillCellChroma(comptime LP: comptime_int, cell: *CellTexels) void {
@@ -1297,7 +1298,7 @@ inline fn evaluateLanes(
         break :blk lanes;
     };
     const live = @select(f32, iota < @as(IP, @splat(@intCast(num_pixels))), lane_err, p(0.0));
-    if (!pParams.perceptual and sumIsExact(pParams.weights, nc)) {
+    if (cell.sum_is_exact) {
         // Every term is a whole number and so is every partial sum, all below
         // 2^24, so each addition is exact and the order cannot matter.
         return @reduce(.Add, live);
@@ -1711,7 +1712,12 @@ fn colorCellCompression(
         }
     }
 
-    var cell: CellTexels = .{ .px = texelLanes(pPixels, num_pixels) };
+    const nc: u32 = if (pParams.has_alpha) 4 else 3;
+    var cell: CellTexels = .{
+        .px = texelLanes(pPixels, num_pixels),
+        // The metric, weights and channel count are fixed for every candidate.
+        .sum_is_exact = !pParams.perceptual and sumIsExact(pParams.weights, nc),
+    };
     // Eight lanes when the cell fits in eight, matching `evaluateLanes`.
     if (pParams.perceptual) {
         if (num_pixels <= 8) fillCellChroma(8, &cell) else fillCellChroma(16, &cell);
