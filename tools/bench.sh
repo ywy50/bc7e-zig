@@ -93,7 +93,10 @@ ms() {
         # still exited 0 must not be the fastest sample.
         produced=
         for produced in "$@"; do :; done
-        bytes=$(wc -c <"$produced")
+        bytes=$(wc -c <"$produced") || {
+            echo "bench: cannot verify $produced; this time decides nothing" >&2
+            return 1
+        }
         bytes=${bytes// /}
         if [ "$bytes" -ne "$expect" ]; then
             echo "bench: $produced is $bytes bytes, wanted $expect; this time decides nothing" >&2
