@@ -36,11 +36,7 @@ const Section = struct {
 };
 
 fn isDigits(text: []const u8) bool {
-    if (text.len == 0) return false;
-    for (text) |c| {
-        if (c < '0' or c > '9') return false;
-    }
-    return true;
+    return text.len != 0 and std.mem.findNone(u8, text, "0123456789") == null;
 }
 
 fn parseVersion(text: []const u8) ?[3]u64 {

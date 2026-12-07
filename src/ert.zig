@@ -497,13 +497,11 @@ pub fn reduceEntropy(
         const last_block_to_check = @as(i32, @intCast(block_index)) - 1;
 
         var best_block: [MAX_BLOCK_SIZE_IN_BYTES]u8 = undefined;
-        @memcpy(best_block[0..block_size], p_orig_block);
 
         var best_t = cur_t;
         var best_match_len: u32 = 0;
         var best_match_src_window_ofs: u32 = 0;
         var best_match_dst_window_ofs: u32 = 0;
-        var best_match_src_block_ofs: u32 = 0;
         var best_match_dst_block_ofs: u32 = 0;
         var best_match_bits: f32 = 0.0;
 
@@ -580,7 +578,6 @@ pub fn reduceEntropy(
                                     best_match_len = len;
                                     best_match_src_window_ofs = src_match_window_ofs;
                                     best_match_dst_window_ofs = dst_match_window_ofs;
-                                    best_match_src_block_ofs = src_ofs;
                                     best_match_dst_block_ofs = dst_ofs;
                                     best_match_bits = trial_match_bits;
                                 }
@@ -648,7 +645,6 @@ pub fn reduceEntropy(
                                 best_match_len = len;
                                 best_match_src_window_ofs = src_match_window_ofs;
                                 best_match_dst_window_ofs = dst_match_window_ofs;
-                                best_match_src_block_ofs = ofs;
                                 best_match_dst_block_ofs = ofs;
                                 best_match_bits = trial_match_bits_to_use;
                             }
@@ -662,7 +658,6 @@ pub fn reduceEntropy(
             var best_second_match_len: u32 = 0;
             var best_second_match_src_window_ofs: u32 = 0;
             var best_second_match_dst_window_ofs: u32 = 0;
-            var best_second_match_src_block_ofs: u32 = 0;
             var best_second_match_dst_block_ofs: u32 = 0;
 
             if (params.try_two_matches and best_match_len <= block_size_to_optimize_in_bytes - 3) {
@@ -723,7 +718,6 @@ pub fn reduceEntropy(
                                     best_second_match_len = len;
                                     best_second_match_src_window_ofs = src_match_window_ofs;
                                     best_second_match_dst_window_ofs = dst_match_window_ofs;
-                                    best_second_match_src_block_ofs = ofs;
                                     best_second_match_dst_block_ofs = ofs;
                                 }
                             }

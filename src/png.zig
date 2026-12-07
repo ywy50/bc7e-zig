@@ -918,7 +918,7 @@ pub fn encode(
     ihdr[12] = 0; // no interlace
     try writeChunk(writer, "IHDR", &ihdr);
 
-    try writeData(writer, "IDAT", compressed.written(), max_chunk_len);
+    try writeIdatChunks(writer, compressed.written(), max_chunk_len);
     try writeChunk(writer, "IEND", "");
 }
 
@@ -927,16 +927,12 @@ pub fn encode(
 /// IDAT chunks are one stream per the format.
 const max_chunk_len: usize = 1 << 20;
 
-fn writeData(writer: *std.Io.Writer, tag: *const [4]u8, data: []const u8, limit: usize) !void {
+fn writeIdatChunks(writer: *std.Io.Writer, data: []const u8, limit: usize) !void {
     std.debug.assert(limit > 0);
-    if (data.len == 0) {
-        try writeChunk(writer, tag, "");
-        return;
-    }
     var offset: usize = 0;
     while (offset < data.len) {
         const n = @min(limit, data.len - offset);
-        try writeChunk(writer, tag, data[offset..][0..n]);
+        try writeChunk(writer, "IDAT", data[offset..][0..n]);
         offset += n;
     }
 }
@@ -985,7 +981,7 @@ test "chunked writes respect the limit and keep their CRCs" {
     const data = "0123456789";
     var out = std.Io.Writer.Allocating.init(allocator);
     defer out.deinit();
-    try writeData(&out.writer, "IDAT", data, 4);
+    try writeIdatChunks(&out.writer, data, 4);
 
     const bytes = out.written();
     var offset: usize = 0;

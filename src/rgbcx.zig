@@ -446,10 +446,6 @@ var g_total_ordering3_hash: [256]u16 = @splat(0);
 var g_selector_factors4: [NUM_UNIQUE4][3]f32 = undefined;
 var g_selector_factors3: [NUM_UNIQUE3][3]f32 = undefined;
 
-fn iabs(v: i32) u32 {
-    return @intCast(if (v < 0) -v else v);
-}
-
 fn scale5(v: u32) u32 {
     return (v << 3) | (v >> 2);
 }
@@ -494,44 +490,26 @@ fn interpHalf6(c0: u32, c1: u32, mode: Bc1Approx) u32 {
     };
 }
 
-fn prepareSingleColorTable(table: *[256]MatchEntry, expand: []const u8, size: u32, mode: Bc1Approx) void {
-    for (0..256) |i| {
-        var lowest_e: i32 = 256;
-        for (0..size) |lo| {
-            const lo_e: u32 = expand[lo];
-            for (0..size) |hi| {
-                const hi_e: u32 = expand[hi];
-                const v: u32 = if (size == 32)
-                    interp5(@intCast(hi), @intCast(lo), hi_e, lo_e, mode)
-                else
-                    interp6(hi_e, lo_e, mode);
-                var e: i32 = @intCast(iabs(@as(i32, @intCast(v)) - @as(i32, @intCast(i))));
-                if (mode == .ideal or mode == .ideal_round4) {
-                    e += @intCast((iabs(@as(i32, @intCast(hi_e)) - @as(i32, @intCast(lo_e))) * 3) / 100);
-                }
-                if (e < lowest_e or (e == lowest_e and lo == hi)) {
-                    table[i] = .{ .hi = @intCast(hi), .lo = @intCast(lo), .e = @intCast(e) };
-                    lowest_e = e;
-                }
-            }
-        }
-    }
-}
+fn prepareColorTable(
+    table: *[256]MatchEntry,
+    expand: []const u8,
+    mode: Bc1Approx,
+    comptime ratio: enum { two_thirds, half },
+) void {
+    const interpolate5 = if (ratio == .half) interpHalf5 else interp5;
+    const interpolate6 = if (ratio == .half) interpHalf6 else interp6;
 
-fn prepareHalfColorTable(table: *[256]MatchEntry, expand: []const u8, size: u32, mode: Bc1Approx) void {
     for (0..256) |i| {
         var lowest_e: i32 = 256;
-        for (0..size) |lo| {
-            const lo_e: u32 = expand[lo];
-            for (0..size) |hi| {
-                const hi_e: u32 = expand[hi];
-                const v: u32 = if (size == 32)
-                    interpHalf5(@intCast(hi), @intCast(lo), hi_e, lo_e, mode)
+        for (expand, 0..) |lo_e, lo| {
+            for (expand, 0..) |hi_e, hi| {
+                const v = if (expand.len == 32)
+                    interpolate5(@intCast(hi), @intCast(lo), hi_e, lo_e, mode)
                 else
-                    interpHalf6(hi_e, lo_e, mode);
-                var e: i32 = @intCast(iabs(@as(i32, @intCast(v)) - @as(i32, @intCast(i))));
+                    interpolate6(hi_e, lo_e, mode);
+                var e: i32 = @intCast(@abs(@as(i32, @intCast(v)) - @as(i32, @intCast(i))));
                 if (mode == .ideal or mode == .ideal_round4) {
-                    e += @intCast((iabs(@as(i32, @intCast(hi_e)) - @as(i32, @intCast(lo_e))) * 3) / 100);
+                    e += @intCast((@abs(@as(i32, @intCast(hi_e)) - @as(i32, @intCast(lo_e))) * 3) / 100);
                 }
                 if (e < lowest_e or (e == lowest_e and lo == hi)) {
                     table[i] = .{ .hi = @intCast(hi), .lo = @intCast(lo), .e = @intCast(e) };
@@ -654,10 +632,10 @@ fn initMatchTables(tables: *MatchTables, mode: Bc1Approx) void {
     for (0..64) |i| expand6[i] = @intCast(scale6(@intCast(i)));
 
     tables.mode = mode;
-    prepareSingleColorTable(&tables.match5_equals1, &expand5, 32, mode);
-    prepareHalfColorTable(&tables.match5_half, &expand5, 32, mode);
-    prepareSingleColorTable(&tables.match6_equals1, &expand6, 64, mode);
-    prepareHalfColorTable(&tables.match6_half, &expand6, 64, mode);
+    prepareColorTable(&tables.match5_equals1, &expand5, mode, .two_thirds);
+    prepareColorTable(&tables.match5_half, &expand5, mode, .half);
+    prepareColorTable(&tables.match6_equals1, &expand6, mode, .two_thirds);
+    prepareColorTable(&tables.match6_half, &expand6, mode, .half);
 }
 
 test "the BC1 tables load with the published entries" {

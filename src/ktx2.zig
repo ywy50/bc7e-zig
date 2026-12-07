@@ -34,10 +34,6 @@ pub fn dfdLength(format: Format) usize {
     return 28 + 16 * sampleCount(format);
 }
 
-fn descriptorBlockSize(format: Format) u16 {
-    return @intCast(24 + 16 * sampleCount(format));
-}
-
 pub fn vkFormat(format: Format, srgb: bool) u32 {
     return switch (format) {
         .bc1 => if (srgb) 132 else 131, // BC1_RGB_UNORM(_SRGB)_BLOCK
@@ -97,12 +93,11 @@ fn samplesFor(format: Format, srgb: bool) [2]Sample {
 
 fn buildDfd(format: Format, srgb: bool) [60]u8 {
     const length = dfdLength(format);
-    const block_size = descriptorBlockSize(format);
     var dfd: [60]u8 = @splat(0);
     std.mem.writeInt(u32, dfd[0..4], @intCast(length), .little); // totalSize
     std.mem.writeInt(u32, dfd[4..8], 0, .little); // vendorId, descriptorType
     std.mem.writeInt(u16, dfd[8..10], 2, .little); // versionNumber
-    std.mem.writeInt(u16, dfd[10..12], block_size, .little);
+    std.mem.writeInt(u16, dfd[10..12], @intCast(length - @sizeOf(u32)), .little); // descriptorBlockSize excludes totalSize
     dfd[12] = colorModel(format);
     dfd[13] = 1; // KHR_DF_PRIMARIES_BT709
     // The transfer describes the declared format: a format without an sRGB

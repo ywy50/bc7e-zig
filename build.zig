@@ -138,8 +138,6 @@ pub fn build(b: *std.Build) void {
     };
     const mod_tests = b.addTest(.{ .root_module = mod_test_root, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
-    const exe_tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters });
-    const run_exe_tests = b.addRunArtifact(exe_tests);
 
     const test_step = b.step("test", "Run the tests");
     test_step.dependOn(&run_mod_tests.step);
@@ -163,7 +161,6 @@ pub fn build(b: *std.Build) void {
     const fuzz_tests = b.addTest(.{ .root_module = mod_test_root, .use_llvm = true, .filters = test_filters });
     const lib_test_step = b.step("test-lib", "Run the library's tests alone, built with LLVM (the --fuzz target)");
     lib_test_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
-    test_step.dependOn(&run_exe_tests.step);
 
     // The comparison harness encodes a raw RGBA8 file to blocks. It is a
     // development tool, not the command-line encoder, so it is not installed
