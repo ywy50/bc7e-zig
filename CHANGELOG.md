@@ -10,6 +10,7 @@ is the procedure.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
 
 ### Added
 
@@ -1205,3 +1206,6 @@ is the procedure.
   3.62%/4.99%, BC5 5.43%/5.84%, bc7e BC7 7.87%/8.41%, scalar BC7
   11.73%/12.36%. The bytes equal upstream `bc7enc -z1.0 -zt` for every
   format on both this image and the synthetic fixture.
+
+[Unreleased]: https://github.com/ywy50/bc7e-zig/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/ywy50/bc7e-zig/releases/tag/v0.1.0
