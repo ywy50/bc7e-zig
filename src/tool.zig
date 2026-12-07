@@ -680,18 +680,18 @@ fn writeSweepCsv(writer: *std.Io.Writer, paths: []const []const u8, rates: []con
     }
 }
 
-/// One CSV field, `prefix ++ name ++ suffix`. A name with a comma, quote, or
-/// line break is quoted and its quotes doubled, so the field stays one column.
-/// The quote is the first byte of the field: a space before it would be data,
-/// and the comma inside would split the column anyway.
+/// One CSV field, `prefix ++ name ++ suffix`. Quote separators and escape
+/// formula-like names so spreadsheets read both headers as literal text.
 fn writeCsvField(writer: *std.Io.Writer, name: []const u8, prefix: []const u8, suffix: []const u8) !void {
-    if (std.mem.indexOfAny(u8, name, ",\"\r\n") == null) {
-        try writer.writeAll(prefix);
-        try writeDisplayPath(name, writer);
-        try writer.writeAll(suffix);
-        return;
+    const quote = std.mem.indexOfAny(u8, name, ",\"\r\n") != null;
+    if (quote) try writer.writeByte('"');
+    const trimmed = std.mem.trimStart(u8, name, " ");
+    for ([_][]const u8{ "=", "+", "-", "@", "＝", "＋", "－", "＠" }) |marker| {
+        if (std.mem.startsWith(u8, trimmed, marker)) {
+            try writer.writeByte('\\');
+            break;
+        }
     }
-    try writer.writeByte('"');
     try writer.writeAll(prefix);
     var rest = name;
     while (std.mem.indexOfScalar(u8, rest, '"')) |at| {
@@ -701,7 +701,7 @@ fn writeCsvField(writer: *std.Io.Writer, name: []const u8, prefix: []const u8, s
     }
     try writeDisplayPath(rest, writer);
     try writer.writeAll(suffix);
-    try writer.writeByte('"');
+    if (quote) try writer.writeByte('"');
 }
 
 fn ertFormat(format: texture.Format) ert.Format {
@@ -2549,6 +2549,13 @@ test "a sweep header quotes a basename that would split a column" {
     const quoted = [_][]const u8{"a\"b\x1b.png"};
     try writeSweepCsv(&quote_writer, &quoted, &rates_one, &psnrs_one);
     try testing.expect(std.mem.indexOf(u8, quote_writer.buffered(), "\"a\"\"b\\x1b.png Rate\"") != null);
+
+    var formula_buf: [2048]u8 = undefined;
+    var formula_writer: std.Io.Writer = .fixed(&formula_buf);
+    const formula_names = [_][]const u8{ "dir/=shot.png", "dir/ ＋angle,side.png" };
+    try writeSweepCsv(&formula_writer, &formula_names, &rates, &psnrs);
+    try testing.expect(std.mem.startsWith(u8, formula_writer.buffered(), "lambda, avg_rate, avg_psnr,\\=shot.png Rate,\\ =shot.png PSNR," ++
+        "\"\\ ＋angle,side.png Rate\",\"\\  ＋angle,side.png PSNR\"\n"));
 }
 
 test "the help and version flags are honoured in any position" {

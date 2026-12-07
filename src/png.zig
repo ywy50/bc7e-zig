@@ -40,9 +40,8 @@ const ColorType = enum(u8) {
 
 /// Texels `decode` will allocate. 2^30 RGBA8 texels are 4 GiB, a 32768x32768
 /// texture. A larger count is `OutOfMemory` before the buffer exists. The
-/// expansion check still allows 16384 texels per IDAT byte, so a 1 GiB IDAT
-/// can name 2^44 texels (64 TiB). Filling that buffer faults the pages in on
-/// a host that overcommits, which can kill this process and others.
+/// expansion check only verifies that the IDAT is large enough to hold the
+/// scanlines. A valid stream can still expand to more than this cap.
 const max_pixel_count: usize = 1 << 30;
 
 // A deflate match emits at most 258 bytes using at least one bit each for
@@ -759,6 +758,21 @@ test "a short PNG stream leaves undecoded texels untouched" {
     try std.testing.expectError(error.InvalidData, decode(fixed.allocator(), out.buffered()));
     try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
     try std.testing.expectEqualSlices(u8, &@as([@sizeOf(Rgba8)]u8, @splat(0x42)), &pixel_bytes);
+}
+
+test "IDAT too short for a 16-bit RGBA scanline is refused before allocation" {
+    var ihdr = oneTexelGreyHeader();
+    std.mem.writeInt(u32, ihdr[0..4], 8192, .big);
+    ihdr[8] = 16;
+    ihdr[9] = @backingInt(ColorType.rgba);
+
+    var png_bytes: [80]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&png_bytes);
+    try out.writeAll("\x89PNG\r\n\x1a\n");
+    try writeChunk(&out, "IHDR", &ihdr);
+    try writeChunk(&out, "IDAT", "\x78\x01");
+    try writeChunk(&out, "IEND", "");
+    try std.testing.expectError(error.InvalidData, decode(std.testing.failing_allocator, out.buffered()));
 }
 
 test "a picture past 4 GiB of RGBA is refused before allocation" {

@@ -449,7 +449,9 @@ uv run tools/decode-outside.py texture.dds unpacked.png
 ```
 
 The helper requires Python 3.12 or newer. Its uv lockfile records the
-package versions and distribution hashes.
+package versions and distribution hashes. Before calling the native decoder,
+the helper checks that the requested mip payload is complete and its decoded
+RGBA byte count fits in a signed 32-bit integer.
 
 It prints the largest difference for each decoder and exits 1 when one exceeds
 the format's allowance: 0 for BC7, and for BC1 to BC5 0 in software and 2 on

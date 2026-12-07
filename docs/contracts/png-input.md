@@ -122,6 +122,7 @@ stderr when stdout is a report or a CSV row (`--report -` or `--csv -`).
 | A zlib stream that fails to inflate, fails its header check, requests a preset dictionary, or has an incorrect Adler-32 checksum, even when the `IDAT` CRC is valid | `InvalidData` |
 | Inflated data whose length differs from the image's row layout, or compressed data that continues past the end of the zlib stream | `InvalidData` |
 | More pixels than 16384 times the `IDAT` length, which a deflate stream of that size cannot expand to | `InvalidData`, before the RGBA buffer is allocated. 16384 is twice the densest row this reader turns into RGBA. A picture the `IDAT` can hold is allocated, up to 2^30 texels. The test `an unknown compression, a missing image and a bad filter are refused` pins a 2^20 by 2^20 header with a one-byte `IDAT` |
+| The scanline layout needs more than 1032 inflated bytes per `IDAT` byte | `InvalidData`, before the scanline and RGBA buffers are allocated. The test `IDAT too short for a 16-bit RGBA scanline is refused before allocation` covers the effect of sample depth and channel count |
 | A palette index past the populated palette | `BadPalette` |
 | Memory exhausted while inflating or allocating the image, or more than 2^30 texels (4 GiB of RGBA8) | `OutOfMemory`, not `InvalidData`. A legal image can be larger than memory, which is the caller's condition rather than a malformed file's. The ceiling is applied before the buffer is allocated, including when the allocator would overcommit. The test `a picture past 4 GiB of RGBA is refused before allocation` pins a 65536 by 16385 header whose `IDAT` passes the expansion check |
 | Compression or filter method not 0, or an interlace value above 1 | `Unsupported`, `BadHeader` |
@@ -160,9 +161,9 @@ written, the run exits 5 naming the PNG and the container remains.
   is `OutOfMemory` before allocation. That is 4 GiB of RGBA8, a 32768x32768
   texture, and it holds even when the `IDAT` is long enough to pass the
   expansion check.
-- The required scanline bytes must also fit within deflate's maximum
-  expansion of 1032 bytes per compressed byte. The reader rejects an
-  impossible layout with `InvalidData` before allocating pixels.
+- The required scanline bytes, including filter bytes, must also fit within
+  deflate's maximum expansion of 1032 bytes per compressed byte. The reader
+  rejects an impossible layout with `InvalidData` before allocating pixels.
   The test `a PNG whose scanlines exceed deflate expansion is refused before
   allocation` covers a 16-bit RGBA header that passes the pixel-count check.
 - The decoder writes RGBA texels as it decodes each scanline. If the stream

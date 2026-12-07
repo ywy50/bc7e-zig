@@ -33,10 +33,16 @@ case "$checksum" in
 "$digest  $archive" | "$digest *$archive") ;;
 *) echo "verify-archive: $archive.sha256 does not name $archive" >&2; exit 1 ;;
 esac
+# Hash the archive we will extract. A checksum file passed to -c can name
+# another file, leaving this archive unchecked.
 if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s\n' "$checksum" | sha256sum -c -
+    actual=$(sha256sum -b "$archive")
 else
-    printf '%s\n' "$checksum" | shasum -a 256 -c -
+    actual=$(shasum -a 256 -b "$archive")
+fi
+if [ "$(printf '%s' "$digest" | tr 'A-F' 'a-f')" != "${actual%% *}" ]; then
+    echo "verify-archive: $archive does not match $archive.sha256" >&2
+    exit 1
 fi
 
 work=$(mktemp -d)

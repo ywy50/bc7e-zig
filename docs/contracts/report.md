@@ -152,6 +152,9 @@ lambda, avg_rate, avg_psnr,one.png Rate, one.png PSNR,...
 
 A picture name with a comma, quote, or line break is quoted. Quotes inside
 the name are doubled, and ASCII control bytes are written as `\xNN` escapes.
+Both column headers for a basename that starts with `=`, `+`, `-`, or `@`
+get a leading backslash so spreadsheets treat them as text. The same rule
+covers fullwidth forms and names with spaces before the marker.
 
 `avg_rate` and `avg_psnr` are the means across the listing; each picture then
 has its own rate and PSNR. The rate is the deflate bits per padded texel of

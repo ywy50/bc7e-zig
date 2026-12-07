@@ -85,6 +85,10 @@ def read_dds(path: str, level: int = 0):
         offset += ((width + 3) // 4) * ((height + 3) // 4) * block_bytes
         width, height = max(1, width // 2), max(1, height // 2)
     size = ((width + 3) // 4) * ((height + 3) // 4) * block_bytes
+    # texture2ddecoder computes the RGBA allocation with 32-bit arithmetic
+    # and passes only the source pointer to its native decoder.
+    if width * height * 4 > 0x7fffffff:
+        sys.exit(f"decode-outside: {path} level {level} is too large for the decoder")
     if len(data) < offset + size:
         available = max(0, len(data) - offset)
         sys.exit(f"decode-outside: {path} has a truncated level {level} ({available} of {size} bytes)")
