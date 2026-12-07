@@ -15,7 +15,6 @@ const decode = @import("decode.zig");
 
 pub const Rgba = [4]u8;
 
-const MAX_BLOCK_PIXELS: u32 = 12 * 12;
 const MAX_BLOCK_SIZE_IN_BYTES: u32 = 256;
 const MIN_MATCH_LEN: u32 = 3;
 const LITERAL_BITS: f32 = 13.0;
@@ -415,7 +414,7 @@ pub fn reduceEntropy(
 
     // The callback interface is fixed at 4x4 RGBA, so accept no more.
     const total_block_pixels_wide: u64 = @as(u64, block_width) * @as(u64, block_height);
-    if (total_block_pixels_wide == 0 or total_block_pixels_wide > MAX_BLOCK_PIXELS or total_block_pixels_wide > 16) return false;
+    if (total_block_pixels_wide == 0 or total_block_pixels_wide > 16) return false;
     const total_block_pixels: u32 = @intCast(total_block_pixels_wide);
     // The same quotient for every block and trial: the weight sum and the
     // pixel count do not change inside the pass.
@@ -1140,6 +1139,9 @@ fn applyRange(
         .bc3, .bc5, .bc7 => 16,
     };
     if (blocks.len % block_bytes != 0) return error.LengthMismatch;
+    // The pass indexes blocks and window offsets as `int`, as upstream does;
+    // a payload past that range cannot be addressed, so it is refused rather
+    // than trapping on the cast in a checked build.
     if (!payloadFitsWindow(blocks.len)) return error.TooManyBlocks;
     const num_blocks: u32 = @intCast(blocks.len / block_bytes);
     // Checked in 64 bits: the product of two large dimensions must compare
