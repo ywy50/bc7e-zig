@@ -178,20 +178,11 @@ pub fn build(b: *std.Build) void {
     // gains `tools/` keeps its cached configuration until `build.zig` changes.
     // `tools/package-check.sh` runs the whitelisted tree for real.
     const have_tools = if (b.root.root_dir.handle.access(b.graph.io, "tools", .{})) |_| true else |_| false;
-    // CI's formatter check. `tools/` is checkout-only, same as the steps below:
-    // a missing path fails configuration on Zig 0.17.
-    const fmt_paths: []const std.Build.LazyPath = if (have_tools) &.{
-        b.path("build.zig"),
-        b.path("build.zig.zon"),
-        b.path("src"),
-        b.path("tools"),
-    } else &.{
-        b.path("build.zig"),
-        b.path("build.zig.zon"),
-        b.path("src"),
-    };
-    const fmt_step = b.step("fmt", "Check formatting (the CI formatter check)");
-    fmt_step.dependOn(&b.addFmt(.{ .paths = fmt_paths, .check = true }).step);
+    // Include checkout-only tools in CI's Zig source checks when present.
+    const fmt = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check", "--ast-check", "build.zig", "build.zig.zon", "src" });
+    fmt.setCwd(b.path("."));
+    if (have_tools) fmt.addArg("tools");
+    b.step("fmt", "Check Zig formatting and AST diagnostics").dependOn(&fmt.step);
     if (have_tools) {
         const raw_bc7 = b.addExecutable(.{
             .name = "raw-bc7",
