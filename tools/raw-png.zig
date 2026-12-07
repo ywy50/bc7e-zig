@@ -39,7 +39,7 @@ fn run(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    var file = std.Io.Dir.cwd().createFile(init.io, args[2], .{ .truncate = false }) catch |err| {
+    var file = std.Io.Dir.cwd().createFile(init.io, args[2], .{ .read = @import("builtin").os.tag == .windows, .truncate = false }) catch |err| {
         writeStderrFmt(init.io, "raw-png: cannot write {s}: {s}\n", .{ args[2], @errorName(err) });
         std.process.exit(1);
     };

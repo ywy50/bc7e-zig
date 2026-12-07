@@ -150,7 +150,7 @@ fn run(init: std.process.Init) !void {
     const requested = if (threads == 0) cpu_count else threads;
     const used = @max(@min(requested, @min(ceiling, nblocks)), 1);
 
-    var file = std.Io.Dir.cwd().createFile(init.io, out_path, .{ .truncate = false }) catch |err| {
+    var file = std.Io.Dir.cwd().createFile(init.io, out_path, .{ .read = @import("builtin").os.tag == .windows, .truncate = false }) catch |err| {
         const line = std.fmt.allocPrint(arena, "raw-bc7: cannot write {s}: {s}\n", .{ out_path, @errorName(err) }) catch "raw-bc7: cannot write output\n";
         writeStderr(init.io, line);
         std.process.exit(1);

@@ -74,7 +74,7 @@ fn run(init: std.process.Init) !void {
         @memcpy(output[index * 64 ..][0..64], std.mem.sliceAsBytes(&pixels));
     }
 
-    var file = std.Io.Dir.cwd().createFile(init.io, args[5], .{ .truncate = false }) catch |err| {
+    var file = std.Io.Dir.cwd().createFile(init.io, args[5], .{ .read = @import("builtin").os.tag == .windows, .truncate = false }) catch |err| {
         writeStderrFmt(init.io, "raw-decode: cannot write {s}: {s}\n", .{ args[5], @errorName(err) });
         std.process.exit(1);
     };

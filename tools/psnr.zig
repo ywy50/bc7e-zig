@@ -143,7 +143,8 @@ fn payloadAtLevel(file: []const u8, format: Format, w: usize, h: usize, level: u
         if (entry + bc7enc.ktx2.level_index_size > file.len) return error.Truncated;
         const offset: usize = @intCast(std.mem.readInt(u64, file[entry..][0..8], .little));
         const length: usize = @intCast(std.mem.readInt(u64, file[entry + 8 ..][0..8], .little));
-        if (length != expected) return error.LengthMismatch;
+        const uncompressed_length = std.mem.readInt(u64, file[entry + 16 ..][0..8], .little);
+        if (length != expected or uncompressed_length != length) return error.LengthMismatch;
         // Compare without adding: a crafted header can put both near 2^64,
         // and `offset + length` would trap instead of being refused.
         if (offset > file.len or length > file.len - offset) return error.Truncated;
