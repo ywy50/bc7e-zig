@@ -370,6 +370,13 @@ fn rdoSettings(options: *const Options) ert.Settings {
     return settings;
 }
 
+fn rdoPassesPerBlock(format: dds.Format) u64 {
+    return switch (format) {
+        .bc3, .bc5 => 2,
+        else => 1,
+    };
+}
+
 /// The lambda sweep's fixed list, upstream's `s_lambdas` in `graph_mode`.
 const sweep_lambdas = [_]f32{ 0.01, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0 };
 
@@ -563,7 +570,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                 settings.lambda = lambda;
                 settings.threads = options.threads;
                 if (block_texels == null) block_texels = try buildBlockTexels(image_alloc, source);
-                _ = ert.applyLevel(
+                const modified = ert.applyLevel(
                     lambda_alloc,
                     blocks,
                     block_texels.?,
@@ -576,6 +583,19 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                     printStderr(init.io, "bc7enc: --sweep {f}: {s}\n", .{ displayPath(path), @errorName(err) });
                     exit(.failed);
                 };
+                if (settings.debug_output) {
+                    const passes_per_block = rdoPassesPerBlock(options.pixel_format);
+                    const passes = @as(u64, blocks.len / dds.blockBytes(options.pixel_format)) * passes_per_block;
+                    const line = try std.fmt.allocPrint(lambda_alloc, "rdo: sweep {f}, lambda {d:.6}: modified {d}/{d} {s} ({d:.2}%)\n", .{
+                        displayPath(path),
+                        lambda,
+                        modified,
+                        passes,
+                        if (passes_per_block == 2) "block components" else "blocks",
+                        percent(modified, passes),
+                    });
+                    try writeText(init.io, .stderr(), line);
+                }
             }
             const pixels = try decodeTopLevel(lambda_alloc, source, options.pixel_format, blocks, options.bc1);
             const m = report.metrics(reference, pixels);
@@ -2036,10 +2056,7 @@ pub fn run(init: std.process.Init) !void {
         if (scored_elsewhere) {
             printStderr(init.io, "bc7enc: warning: RDO scores BC4 on red and BC5 on red and green, so it optimises a channel this block does not store\n", .{});
         }
-        const passes_per_block: u64 = switch (options.pixel_format) {
-            .bc3, .bc5 => 2,
-            else => 1,
-        };
+        const passes_per_block = rdoPassesPerBlock(options.pixel_format);
         const count_unit = if (passes_per_block == 2) "block components" else "blocks";
         var total_modified: u64 = 0;
         var total_passes: u64 = 0;
@@ -2277,7 +2294,7 @@ pub fn run(init: std.process.Init) !void {
         level0 = try measureLevel0(levels[0], block_list[0], container_format, options.bc1, options.bc45, unpacked_level0);
     }
 
-    if (options.csv) |csv_path| {
+    const csv_row = if (options.csv != null) blk: {
         const m = level0.?.metrics;
         const texels = paddedTexels(levels[0]);
         const rate = if (texels == 0)
@@ -2288,20 +2305,14 @@ pub fn run(init: std.process.Init) !void {
         // the format carries them, its own channels otherwise, so a BC4 row is
         // not a measurement of decoded zeros.
         const psnr = report.pooledColourPsnr(m, report.carriedChannels(options.pixel_format));
-        const row = try std.fmt.allocPrint(arena, "{d:.6},{d:.6},{d:.6}\n", .{ options.rdo.lambda, rate, psnr });
-        if (std.mem.eql(u8, csv_path, "-")) {
-            // `-` is stdout, as it is for --report and --sweep: a reader piping
-            // the row should not find a file named `-` in the working directory.
-            var csv_buffer_out: [512]u8 = undefined;
-            var csv_stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &csv_buffer_out);
-            csv_stdout.interface.writeAll(row) catch |err| failWrite(init.io, "stdout", err);
-            csv_stdout.interface.flush() catch |err| failWrite(init.io, "stdout", err);
-        } else {
-            // Batch runs share a row file, so the size and the row have to be
-            // one critical section: two writers that both read size N write at
-            // N, and one row is lost.
-            appendCsvRow(init.io, csv_file.?, csv_path, row);
-        }
+        break :blk try std.fmt.allocPrint(arena, "{d:.6},{d:.6},{d:.6}\n", .{ options.rdo.lambda, rate, psnr });
+    } else null;
+    if (csv_to_stdout) {
+        // When both measurements go to stdout, the CSV row goes first.
+        var csv_buffer_out: [512]u8 = undefined;
+        var csv_stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &csv_buffer_out);
+        csv_stdout.interface.writeAll(csv_row.?) catch |err| failWrite(init.io, "stdout", err);
+        csv_stdout.interface.flush() catch |err| failWrite(init.io, "stdout", err);
     }
 
     if (options.report) |report_path| {
@@ -2370,6 +2381,9 @@ pub fn run(init: std.process.Init) !void {
         elapsed_ms,
     });
     try statusLine(init.io, line, stdoutCarriesData(&options));
+    // A row in a batch log records a successful run. Add it after the other
+    // outputs have finished, including a report sent to stdout.
+    if (csv_file) |file| appendCsvRow(init.io, file, options.csv.?, csv_row.?);
 }
 
 const testing = std.testing;
