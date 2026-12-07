@@ -90,6 +90,10 @@ stdout and stderr, including the `wrote` line and the text after a path; the
 help text's layout; any time printed; and the report's numbers when the bytes
 they measure change.
 
+`--rdo-debug` counts rewrites per block component for BC3 and BC5. BC3
+contributes one colour and one alpha component per block, and BC5 contributes
+one red and one green component. Other formats count whole blocks.
+
 ## Breaking changes, and how the version shows them
 
 The version is `MAJOR.MINOR.PATCH` and has one home, `build.zig.zon`.

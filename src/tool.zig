@@ -121,7 +121,7 @@ pub const help_text =
     \\                     leave zero-MSE blocks alone (default: off)
     \\  --rdo-ultrasmooth on|off
     \\                     pass the ultrasmooth MSE scales (default: on)
-    \\  --rdo-debug        print the number of blocks ERT modified
+    \\  --rdo-debug        print ERT's modification counts
     \\  --rdo-sequential   run the RDO pass on one thread, so the output is the
     \\                     sequential pass's bytes (upstream's -zt); without it
     \\                     the pass splits at 4096 blocks like upstream's
@@ -147,7 +147,7 @@ pub const help_text =
     \\  bc7enc --pixel-format bc3 a.png                      BC3 (or bc1/bc4/bc5)
     \\  bc7enc --pixel-format bc1 -o a.ktx2 a.png            BC1, KTX2 by the name
     \\  bc7enc --rdo-lambda 1.0 a.png                        smaller under zstd
-    \\  bc7enc --rdo-lambda 1.0 --rdo-debug a.png            with the block count
+    \\  bc7enc --rdo-lambda 1.0 --rdo-debug a.png            with modification counts
     \\  bc7enc --rdo-sequential --rdo-lambda 1 a.png         upstream's -zt bytes
     \\  bc7enc --report - a.png                              metrics on stdout
     \\  bc7enc --bc7-encoder scalar a.png                    scalar, not bc7e
@@ -1998,8 +1998,13 @@ pub fn run(init: std.process.Init) !void {
         if (scored_elsewhere) {
             printStderr(init.io, "bc7enc: warning: RDO scores BC4 on red and BC5 on red and green, so it optimises a channel this block does not store\n", .{});
         }
+        const passes_per_block: u64 = switch (options.pixel_format) {
+            .bc3, .bc5 => 2,
+            else => 1,
+        };
+        const count_unit = if (passes_per_block == 2) "block components" else "blocks";
         var total_modified: u64 = 0;
-        var total_blocks: u64 = 0;
+        var total_passes: u64 = 0;
         // Block texels and the pass's channel buffers are one level at a time.
         // The process arena would keep every level's copy until the run ends.
         var rdo_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -2020,25 +2025,28 @@ pub fn run(init: std.process.Init) !void {
                 rdoSettings(&options),
                 .{ .allow_3color = options.bc1.allow_3color, .transparent_black = options.bc1.transparent_black, .approx = ertApprox(options.bc1.approx) },
             );
+            const passes = @as(u64, blocks_x) * blocks_y * passes_per_block;
             total_modified += modified;
-            total_blocks += blocks_x * blocks_y;
+            total_passes += passes;
             if (options.rdo.debug_output) {
                 var rdo_buffer: [256]u8 = undefined;
-                const rdo_line = try std.fmt.bufPrint(&rdo_buffer, "rdo: level {d}: modified {d}/{d} blocks ({d:.2}%)\n", .{
+                const rdo_line = try std.fmt.bufPrint(&rdo_buffer, "rdo: level {d}: modified {d}/{d} {s} ({d:.2}%)\n", .{
                     index,
                     modified,
-                    blocks_x * blocks_y,
-                    percent(modified, blocks_x * blocks_y),
+                    passes,
+                    count_unit,
+                    percent(modified, passes),
                 });
                 try writeStderr(init.io, rdo_line);
             }
         }
         if (options.rdo.debug_output and levels.len > 1) {
             var rdo_buffer: [256]u8 = undefined;
-            const rdo_line = try std.fmt.bufPrint(&rdo_buffer, "rdo: total: modified {d}/{d} blocks ({d:.2}%)\n", .{
+            const rdo_line = try std.fmt.bufPrint(&rdo_buffer, "rdo: total: modified {d}/{d} {s} ({d:.2}%)\n", .{
                 total_modified,
-                total_blocks,
-                percent(total_modified, total_blocks),
+                total_passes,
+                count_unit,
+                percent(total_modified, total_passes),
             });
             try writeStderr(init.io, rdo_line);
         }

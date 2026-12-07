@@ -92,6 +92,12 @@ if [ -e "$work/l20.dds" ]; then
 fi
 
 check encode-mips 0 stdout "level(s)" --mips --srgb "$png" -o "$work/mips.dds"
+check rdo-bc5-component-count 0 stderr '^rdo: level 0: modified [0-9]*/4 block components' \
+    --mips --pixel-format bc5 --rdo-lambda 1 --rdo-debug "$png" -o "$work/rdo-bc5.dds"
+if ! grep -q '^rdo: total: modified [0-9]*/8 block components' "$work/rdo-bc5-component-count.err"; then
+    echo "FAIL rdo-bc5-component-count: wrong total component count"
+    fail=$((fail + 1))
+fi
 check encode-ktx2 0 stdout "level(s)" "$png" -o "$work/one.ktx2"
 check encode-bc1-flags 0 stdout "level(s)" --pixel-format bc1 --bc1-level 19 \
     --bc1-3color --bc1-transparent-black "$png" -o "$work/bc1.dds"

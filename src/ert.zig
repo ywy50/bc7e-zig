@@ -1318,7 +1318,7 @@ fn levelSettingsAccepted(settings: Settings) bool {
 /// Runs the post-process over one level's blocks, mirroring
 /// rdo_bc_encoder.cpp's postprocess_rdo() call shapes. `blocks` is the whole
 /// block payload, `block_pixels` the padded block-major source. Mutates
-/// `blocks` in place; returns the number of blocks written.
+/// `blocks` in place and counts each write from each component pass.
 ///
 /// With `settings.multithreading` set and at least `min_multithreading_blocks`
 /// blocks, the level is split into `settings.threads` ranges, as upstream's
@@ -2088,6 +2088,25 @@ test "invalid arguments are rejected before any work" {
     try std.testing.expectEqual(@as(u8, 0x5A), blocks[0]);
     try std.testing.expectEqual(@as(u8, 0x5A), blocks[blocks.len - 1]);
     try std.testing.expectEqual(@as(u32, 9), modified);
+}
+
+test "zero smoothness threshold still scores flat blocks" {
+    const previous = [8]u8{ 100, 100, 0, 0, 0, 0, 0, 0 };
+    const current = [8]u8{ 101, 101, 0, 0, 0, 0, 0, 0 };
+    var pixels: [32]Rgba = undefined;
+    @memset(pixels[0..16], .{ 100, 0, 0, 255 });
+    @memset(pixels[16..32], .{ 101, 0, 0, 255 });
+
+    var positive_threshold = previous ++ current;
+    var settings = Settings{ .lambda = 1, .max_smooth_block_std_dev = 0.000125 };
+    const scored = try applyLevel(testing.allocator, &positive_threshold, &pixels, 2, 1, .bc4, settings, .{});
+    try testing.expectEqual(@as(u32, 1), scored);
+
+    var zero_threshold = previous ++ current;
+    settings.max_smooth_block_std_dev = 0;
+    const scored_at_zero = try applyLevel(testing.allocator, &zero_threshold, &pixels, 2, 1, .bc4, settings, .{});
+    try testing.expectEqual(scored, scored_at_zero);
+    try testing.expectEqualSlices(u8, &positive_threshold, &zero_threshold);
 }
 
 test "colour weights wrap like upstream's uint32 sum" {

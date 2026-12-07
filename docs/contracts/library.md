@@ -646,6 +646,10 @@ pub fn reduceEntropy(
   The test "a zero smoothness threshold keeps exact matches for flat blocks"
   checks the same replacement at positive and negative zero and at the
   smallest CLI threshold (0.000125).
+  The test "zero smoothness threshold still scores flat blocks" checks that
+  two flat BC4 blocks whose initial encodings are exact produce the same
+  bytes and one modification at zero and at 0.000125. Before the zero-threshold
+  guard, the flat block's score became NaN and the pass made zero modifications.
 - **Out-params.** `total_modified` is incremented once per block written and is
   not reset, as upstream does; the caller starts it at zero.
 - **No allocation and no I/O.** The hash table and work buffers are on the
@@ -764,6 +768,8 @@ Only step 4 is a difference from the C++ object: the buffers belong to the
 caller, so nothing is retained that the caller did not ask for. `applyLevel`
 allocates working storage for the pass — MSE scales for BC1, BC3 and BC7, and
 per-channel texel copies for BC3 and BC5 — and frees it before returning.
+Its return value counts writes across both component passes for BC3 and BC5,
+so one block can contribute two writes.
 
 ### Threads
 
