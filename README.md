@@ -14,22 +14,6 @@ them as DDS or KTX2. It carries the original's two BC7 encoders, its four other
 block encoders, the RDO pass that trades quality for a smaller compressed file,
 and decoders for every format it writes.
 
-- **Byte-identical to the original, which is the point of a port.** The same
-  picture, preset and metric give the same blocks as the pinned upstream
-  commit, checked on every preset, every parameter set the project could find
-  a fixture for, and 322 encodes of four photographs.
-- **BC7 two ways.** `bc7e` is the ISPC compressor, all eight block modes, seven
-  presets and both metrics, 3.7x faster than when the port started and level
-  with the original's AVX2 build on one thread. `--bc7-encoder scalar` runs the
-  older `bc7enc.cpp` encoder, modes 1, 5, 6 and 7, with its reduced-entropy set.
-- **BC1, BC3, BC4 and BC5** through rgbcx at all 19 quality levels, with the
-  three BC1 decode approximations and the punch-through flags.
-- **RDO** with upstream's lambda, lookback, smooth-block and match settings,
-  including its block-chunk split, which is why `--rdo-sequential` exists.
-- **A real tool, not a wrapper.** PNG in, mips generated in linear light for
-  sRGB pictures, DDS (DX10) or KTX2 out, threads that do not change a byte,
-  and `--report` / `--csv` / `--sweep` for measuring what came out.
-
 ## Quick start
 
 Build a release binary:
@@ -51,8 +35,30 @@ zig-out/bin/bc7enc --version
 zig-out/bin/bc7enc --help
 ```
 
-Building needs **Zig 0.17.1** and nothing else. The benchmark that compares
-against the original also needs `ispc`, `cmake` and a C++ compiler.
+Building the port needs **Zig 0.17.1**.
+
+## Features
+
+- **Measured upstream parity.** The bc7e port matched the pinned upstream
+  SSE2 build in all 322 comparisons across 23 pictures, seven presets and two
+  metrics. The corpus includes four Kodak photographs, and separate fixtures
+  cover selected custom parameters. Some inputs produce different blocks.
+  For example, [rounding 16-bit PNG samples](docs/contracts/png-input.md) to
+  eight bits halves the worst-case conversion error and can change the encode.
+- **BC7 two ways.** `bc7e` ports the ISPC compressor with all eight block
+  modes, seven presets and both metrics. `--bc7-encoder scalar` selects the
+  older `bc7enc.cpp` encoder with modes 1, 5, 6 and 7 and its reduced-entropy
+  settings. [Exactness](#exactness) includes the SSE2 and AVX2 comparisons
+  and the timing for the 8192×8192 benchmark.
+- **BC1, BC3, BC4 and BC5** through rgbcx, with quality levels for BC1 and BC3
+  colour and separate endpoint search controls for BC3 alpha, BC4 and BC5.
+  BC1 has punch-through flags, and BC1 and BC3 offer three non-default decode
+  approximations.
+- **RDO** with upstream's lambda, lookback, smooth-block and match settings.
+  Base encoding is independent of the thread count. Parallel RDO can change
+  the output, and `--rdo-sequential` uses a single pass.
+- **Linear-light mipmaps** for sRGB images, DDS (DX10) and KTX2 output, and
+  measurements through `--report`, `--csv` and `--sweep`.
 
 ## Install a release
 
@@ -64,13 +70,13 @@ Download, verify, and unpack. The `awk` step keeps only the line for the
 archive being installed, so `checksums.txt` can list the rest:
 
 ```bash
-mkdir -p ~/.local/bin && cd ~/.local/bin
 release_url=https://github.com/ywy50/bc7e-zig/releases/latest/download
-curl -fLO "$release_url/bc7enc-x86_64-linux.tar.gz" -fLO "$release_url/checksums.txt"
-awk '$2 == "bc7enc-x86_64-linux.tar.gz"' checksums.txt > asset.sha256
-sha256sum -c asset.sha256
-rm -f asset.sha256 checksums.txt
-tar xzf bc7enc-x86_64-linux.tar.gz
+mkdir -p ~/.local/bin && cd ~/.local/bin &&
+  curl -fLO "$release_url/bc7enc-x86_64-linux.tar.gz" -fLO "$release_url/checksums.txt" &&
+  awk '$2 == "bc7enc-x86_64-linux.tar.gz"' checksums.txt > asset.sha256 &&
+  sha256sum -c asset.sha256 &&
+  tar xzf bc7enc-x86_64-linux.tar.gz &&
+  rm -f asset.sha256 checksums.txt
 ```
 
 On macOS use `shasum -a 256 -c` where the block says `sha256sum -c`, and
@@ -160,7 +166,7 @@ BC1 and BC3, whose colour half uses it.
 | `--srgb` | the picture is sRGB: mips average in linear light and the container declares it | |
 | `--flip-y` | reverse the rows before encoding, for bottom-up images | `-y` |
 | `--alpha-from FILE` | take the source's alpha from FILE's green channel, pasted top-left over the shared area | `-a` |
-| `--threads N` | workers; 0 means one per CPU, and the bytes do not depend on the count | |
+| `--threads N` | workers; 0 means one per CPU, and parallel RDO can change the output when the count changes | |
 | `--unpack FILE`, `--unpack-level N` | write a decoded level as an RGBA PNG | |
 | `-o FILE` | output path; the default is beside the source | |
 
@@ -184,9 +190,9 @@ each of those pairs by comparing the bytes.
 | `--csv FILE`, `-` for stdout | append one `lambda,rate,psnr` row per run | `-v` |
 | `--sweep LIST` | every picture in LIST at the fifteen lambdas, in upstream's `graph5.csv` shape | `-G` |
 
-Above 4096 blocks the RDO pass splits its level across the thread count, exactly
-as upstream's OpenMP loop does, and the split changes the bytes; pin `--threads`
-when comparing two runs, or pass `--rdo-sequential`. The measurements are this
+At 4096 blocks or more, parallel RDO splits the level into ranges as upstream's
+OpenMP loop does. The split can change the bytes. Pin `--threads` when comparing
+two runs or pass `--rdo-sequential`. The measurements are this
 tool's: the rate is its own zlib rather than miniz.
 [docs/contracts/report.md](docs/contracts/report.md) says exactly what each
 figure claims, and [docs/contracts/cli.md](docs/contracts/cli.md) covers the
@@ -194,9 +200,10 @@ exit codes, `--version`, and what counts as a breaking change.
 
 ## Development
 
-Zig 0.17.1 builds the library, the tool and the tests. The upstream reference the
-benchmark compares against additionally needs `ispc`, `cmake` and a C++
-compiler.
+Zig 0.17.1 builds the library, the tool and the tests. The byte comparison
+reference also needs ISPC 1.32.0 and `g++` with OpenMP support. The separate
+upstream CMake benchmark needs CMake too. See the
+[benchmarking guide](docs/cookbook/benchmarking.md).
 
 Build with optimisation, as a release does, then run the suite:
 
@@ -232,7 +239,7 @@ each step ended tested and measured against the pinned upstream.
 | Step | Work | State |
 |---|---|---|
 | 1 | BC7 through bc7e: all modes, presets, metrics, threads | done |
-| 2 | Decoders for BC1-BC7 | done |
+| 2 | Decoders for BC1, BC3, BC4, BC5 and BC7 | done |
 | 3 | Command-line tool: PNG in, DDS/KTX2 out | done |
 | 4 | BC1, BC3, BC4, BC5 through rgbcx | done |
 | 5 | Scalar BC7 with reduced entropy | done |
@@ -255,15 +262,14 @@ image; `tools/measure-reduced-entropy.sh` prints both figures.
 
 Step 6's RDO pass matches the original on every block of 17 committed fixtures
 (8,704 blocks: eight base encodings of the test image, two settings each, plus a
-BC5 lookback case), and the CLI's bytes equal upstream `bc7enc -z1.0 -zt` for
-every format. On a 70x46 photograph at lambda 1.0 it makes BC1 4.25%, BC3 2.70%,
+BC5 lookback case). The tested sequential CLI runs also matched the upstream
+`bc7enc -z1.0 -zt` payload across the supported formats. On a 70x46 photograph
+at lambda 1.0 it makes BC1 4.25%, BC3 2.70%,
 BC4 3.62%, BC5 5.43%, bc7e BC7 7.87% and scalar BC7 11.73% smaller under zlib.
 
-The upstream source is pinned at commit
-`b9438627eef73a1157e84201b6fa6eb2ffd6d9f0` and vendored at
-`vendor/bc7enc_rdo/` so the benchmark builds the same tree on any machine. It is
-read-only: a wrapper adapts it, never a patch. A published tree without it
-fetches the same commit with `tools/fetch-upstream.sh`.
+The public checkout fetches upstream commit
+`b9438627eef73a1157e84201b6fa6eb2ffd6d9f0` into `vendor/bc7enc_rdo/` with
+`tools/fetch-upstream.sh`. The reference build compiles that source as-is.
 
 ## Provenance
 

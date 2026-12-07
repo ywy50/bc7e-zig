@@ -200,7 +200,7 @@ done
 printf '\n## Bytes\n\n%d of %d encodes (every picture, seven presets, two metrics) equal the original SSE2 build byte for byte.\n' "$identical" "$cases"
 
 printf '\n## RDO\n\nSlowest preset, lambda 1.0, one sequential pass. Sizes in bytes; packed is zstd -19 of the blocks.\n\n'
-printf '| Picture | Blocks | Packed | Packed with RDO | Saved | PSNR | PSNR with RDO | RDO blocks equal the original |\n|---|---|---|---|---|---|---|---|\n%s' "$rdo_rows"
+printf '| Picture | BC7 payload bytes | Packed | Packed with RDO | Saved | PSNR | PSNR with RDO | RDO blocks equal the original |\n|---|---|---|---|---|---|---|---|\n%s' "$rdo_rows"
 
 printf '\n## Outside decoders and validator\n\n'
 printf -- '- texture2ddecoder, Pillow reading the DDS itself, and the graphics card against the tool'"'"'s own decode: %d of %d pictures differ.\n' "$outside_bad" "$outside_pictures"
