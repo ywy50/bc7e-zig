@@ -326,8 +326,8 @@ pub fn init() void {
 }
 
 fn initTables() void {
-    // Every block reaches here, so the built case must not touch the lock: 32
-    // workers contending for it spent 89% of an ultrafast run spinning.
+    // Keep the ready check lock-free. A lock taken on every block once cost
+    // 89% of an ultrafast run with 32 workers.
     if (@atomicLoad(bool, &codec_initialized, .acquire)) return;
     while (!init_mutex.tryLock()) std.atomic.spinLoopHint();
     defer init_mutex.unlock();
@@ -3572,14 +3572,14 @@ fn handleOpaqueBlockMode6(
 /// Uses this compilation's code. Batch calls through `compressBlocks` or
 /// `compressBlocksThreaded` use the selected kernel.
 pub fn compressBlock(pixels: *const [16][4]u8, params: *const Params) [16]u8 {
+    initTables();
     var block: [16]u8 = undefined;
     compressBlockInto(&block, pixels, params);
     return block;
 }
 
+// The caller prepares this kernel's endpoint tables before encoding.
 fn compressBlockInto(block: *[16]u8, pixels: *const [16][4]u8, params: *const Params) void {
-    initTables();
-
     var temp_pixels: [16]ColorQuad = undefined;
 
     var lo_r: i32 = 255;

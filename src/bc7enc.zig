@@ -302,7 +302,6 @@ var initialized: bool = false;
 /// Idempotent and thread-safe; `compressBlock` calls it, so a caller cannot
 /// forget it.
 pub fn init() void {
-    // Reached once per block: the built case must not touch the lock.
     if (@atomicLoad(bool, &initialized, .acquire)) return;
     while (!init_mutex.tryLock()) std.atomic.spinLoopHint();
     defer init_mutex.unlock();
@@ -2661,7 +2660,11 @@ fn handleOpaqueBlock(
 /// texels and returns true when any texel has alpha < 255.
 pub fn compressBlock(block: *[16]u8, pixels: *const [16][4]u8, params: *const Params) bool {
     init();
+    return compressBlockWithTables(block, pixels, params);
+}
 
+// The caller prepares the endpoint tables before encoding.
+fn compressBlockWithTables(block: *[16]u8, pixels: *const [16][4]u8, params: *const Params) bool {
     var quads: [16]ColorQuad = undefined;
     for (0..16) |i| quads[i] = .{ .c = pixels[i] };
 
@@ -2726,11 +2729,11 @@ pub fn compressBlock(block: *[16]u8, pixels: *const [16][4]u8, params: *const Pa
 }
 
 fn compressBlockSlice(block: []u8, pixels: []const [4]u8, params: *const Params) void {
-    // The sixteen texels are already contiguous, and `compressBlock` copies
+    // The sixteen texels are already contiguous, and the encoder copies
     // them into its cell before it writes the caller's block.
     const px: *const [16][4]u8 = @ptrCast(pixels.ptr);
     const out: *[16]u8 = @ptrCast(block.ptr);
-    _ = compressBlock(out, px, params);
+    _ = compressBlockWithTables(out, px, params);
 }
 
 fn validate(blocks: []const u8, pixels: []const [4]u8) !void {

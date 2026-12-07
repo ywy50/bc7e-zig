@@ -151,12 +151,12 @@ undefined on error.
 
 `init()` builds the lookup tables the encoder uses to choose endpoint
 quantisation. It is idempotent and thread-safe in this port (upstream requires
-a single call before any worker starts), and once the tables exist it reads
-one atomic flag and returns: the encoders reach it for every block, and a lock
-there cost 89% of an ultrafast run on 32 threads
-([report](../reports/2026-11-17-bc7e-speed.md)). `compressBlocks` calls it if needed,
-so a caller cannot forget it; the explicit call remains for symmetry with
-upstream and to keep the first block's latency out of a timed loop.
+a single call before any worker starts). `compressBlock` checks readiness
+before encoding. Batch kernels check once per invocation before their block
+loop. When the tables are ready, the check reads one atomic flag. An earlier
+lock taken on every block cost 89% of an ultrafast run on 32 threads
+([report](../reports/2026-11-17-bc7e-speed.md)). The explicit call remains for
+symmetry with upstream and to keep the first block's latency out of a timed loop.
 
 `rgbcx.init(mode)` selects the process-wide BC1 approximation under an
 exclusive lock. The common tables and each mode's match tables are built
@@ -333,8 +333,9 @@ with `uber_level` 2, reduced entropy with the filterbank back on (the tool's
 the mode 1 p-bit bias at uber 2, quantised mode 6 endpoints with a mode 6 error
 weight, modes 1 and 6 without least squares, and a forced-alpha mode 7 run.
 
-`init()` builds the derived tables and is idempotent and thread-safe;
-`compressBlock` calls it. The published tables come from
+`init()` builds the derived tables and is idempotent and thread-safe.
+Single-block and batch calls check that the tables are ready before encoding
+starts. The published tables come from
 `src/bc7e/tables.zig`.
 
 `reducedEntropyParams(metric, has_alpha)` starts from the metric default and
