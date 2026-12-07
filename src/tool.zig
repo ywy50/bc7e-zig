@@ -2778,6 +2778,39 @@ test "the threaded BC1-BC5 encoder matches the single-threaded one" {
     }
 }
 
+test "BC1-BC5 worker bands cover uneven block ranges byte for byte" {
+    var pixels: [9 * 9]image.Rgba8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x42414e44);
+    prng.random().bytes(std.mem.sliceAsBytes(&pixels));
+
+    for ([_]usize{ 9, 1 }) |height| {
+        const img = image.Image.init(9, height, pixels[0 .. 9 * height]);
+        const count = 3 * ((height + 3) / 4);
+        const threads: usize = if (height == 9) 4 else 8;
+        for ([_]dds.Format{ .bc1, .bc1_rgba, .bc3, .bc4, .bc5 }) |format| {
+            const block_bytes = dds.blockBytes(format);
+            const len = count * block_bytes;
+            var one: [9 * 16]u8 = @splat(0x5A);
+            var many: [9 * 16]u8 = @splat(0xA5);
+            var job = BlockJob{
+                .img = img,
+                .format = format,
+                .bc1 = .{ .allow_3color = format == .bc1_rgba, .transparent_black = format == .bc1_rgba },
+                .bc45 = .{},
+                .blocks = one[0..len],
+                .blocks_x = 3,
+                .block_bytes = block_bytes,
+            };
+            try encodeBlocks(std.mem.Allocator.failing, &job, count, 1);
+            job.blocks = many[0..len];
+            // Only the worker path allocates. A silent fallback would succeed.
+            try testing.expectError(error.OutOfMemory, encodeBlocks(std.mem.Allocator.failing, &job, count, threads));
+            try encodeBlocks(testing.allocator, &job, count, threads);
+            try testing.expectEqualSlices(u8, one[0..len], many[0..len]);
+        }
+    }
+}
+
 test "PNG to BC7 to DDS, one level" {
     const allocator = testing.allocator;
     const decoded = try png.decode(allocator, @embedFile("png/fixtures/rgba8_5x4.png"));

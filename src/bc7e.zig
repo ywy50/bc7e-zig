@@ -4587,6 +4587,52 @@ test "the alpha error term wraps in 32 bits as upstream's does" {
     try std.testing.expectEqual(@as(u64, 65025 * 70000 - (1 << 32)), alphaErrorTerm(255, 70000));
 }
 
+test "least-squares endpoint lanes match the scalar fit bit for bit" {
+    var prng = std.Random.DefaultPrng.init(0x42534337);
+    const random = prng.random();
+    for ([_][]const f32{ &tables.weights2x, &tables.weights3x, &tables.weights4x }) |weights| {
+        const selector_count: u32 = @intCast(weights.len / 4);
+        for (0..34) |sample| {
+            const count: u32 = switch (sample) {
+                0 => 1, // A singular fit with a single selector.
+                1 => 2, // A short cell with both extreme selectors and colors.
+                else => 1 + random.uintLessThan(u32, 16),
+            };
+            var colors: [16]ColorQuad = undefined;
+            var selectors: [16]i32 = undefined;
+            for (colors[0..count], selectors[0..count], 0..) |*color, *selector, i| {
+                if (sample < 2) {
+                    color.* = if (i == 0) ColorQuad.set(0, 255, 0, 255) else ColorQuad.set(255, 0, 255, 0);
+                    selector.* = if (i == 0) 0 else @intCast(selector_count - 1);
+                } else {
+                    for (&color.c) |*channel| channel.* = random.int(u8);
+                    selector.* = @intCast(random.uintLessThan(u32, selector_count));
+                }
+            }
+
+            inline for (.{ 3, 4 }) |channels| {
+                var lo = Vec4.scalar(-1);
+                var hi = Vec4.scalar(-1);
+                computeLeastSquaresEndpoints(channels, count, selectors[0..count], weights, &lo, &hi, colors[0..count]);
+
+                // The scalar fit reads alpha. Feed it one channel at a time
+                // and compare before quantization, including the sign of zero.
+                var scalar_colors: [16]ColorQuad = undefined;
+                for (0..channels) |c| {
+                    for (scalar_colors[0..count], colors[0..count]) |*scalar, color| {
+                        scalar.* = ColorQuad.set(0, 0, 0, color.c[c]);
+                    }
+                    var scalar_lo: f32 = undefined;
+                    var scalar_hi: f32 = undefined;
+                    computeLeastSquaresEndpointsA(count, selectors[0..count], weights, &scalar_lo, &scalar_hi, scalar_colors[0..count]);
+                    try std.testing.expectEqual(@as(u32, @bitCast(scalar_lo)), @as(u32, @bitCast(lo.c[c])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(scalar_hi)), @as(u32, @bitCast(hi.c[c])));
+                }
+            }
+        }
+    }
+}
+
 test "alpha lanes match a scalar search on ties, edges and a short value list" {
     // The vector search keeps the first nearest value and wraps each texel's
     // product in 32 bits before the sum. A tie, a one-entry list, and a weight

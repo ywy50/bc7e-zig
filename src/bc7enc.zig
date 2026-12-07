@@ -3341,6 +3341,28 @@ test "a short last band matches one thread when the destination starts as noise"
     }
 }
 
+test "scalar BC7 worker bands match one thread without falling back" {
+    const raw = @embedFile("bc7e/fixtures/mixed_128x64.rgba");
+    var pixels: [17 * 16][4]u8 = undefined;
+    const bytes = std.mem.sliceAsBytes(&pixels);
+    @memcpy(bytes, raw[0..bytes.len]);
+    const params = Params.initLinear();
+
+    for ([_]usize{ 17, 3 }) |count| {
+        const len = count * 16;
+        var one: [17 * 16]u8 = @splat(0x5A);
+        var many: [17 * 16]u8 = @splat(0xA5);
+        const texels = pixels[0..len];
+        try compressBlocks(one[0..len], texels, &params);
+
+        // The single-thread fallback allocates nothing. Requiring the worker
+        // allocation proves this request reaches the banded path.
+        try testing.expectError(error.OutOfMemory, compressBlocksThreaded(std.mem.Allocator.failing, many[0..len], texels, &params, 8));
+        try compressBlocksThreaded(testing.allocator, many[0..len], texels, &params, 8);
+        try testing.expectEqualSlices(u8, one[0..len], many[0..len]);
+    }
+}
+
 test "the worker count caps at four times the CPU count and at the block count" {
     try testing.expectEqual(@as(usize, 4), workerCount(0, 100, 4));
     try testing.expectEqual(@as(usize, 3), workerCount(3, 100, 8));
