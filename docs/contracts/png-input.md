@@ -118,7 +118,8 @@ stderr when stdout is a report or a CSV row (`--report -` or `--csv -`).
 | `IEND` with a payload | `BadChunk` |
 | Bytes after `IEND` | `TrailingData` |
 | Filter type outside 0..4 | `InvalidFilter` |
-| Inflated data whose length differs from the image's row layout, a zlib stream that will not inflate, or compressed data that continues past the end of the stream (the `IDAT` contents are the datastream and nothing more) | `InvalidData` |
+| A zlib stream that fails to inflate, fails its header check, requests a preset dictionary, or has an incorrect Adler-32 checksum, even when the `IDAT` CRC is valid | `InvalidData` |
+| Inflated data whose length differs from the image's row layout, or compressed data that continues past the end of the zlib stream | `InvalidData` |
 | More pixels than 16384 times the `IDAT` length, which a deflate stream of that size cannot expand to | `InvalidData`, before the RGBA buffer is allocated. 16384 is twice the densest row this reader turns into RGBA. A picture the `IDAT` can hold is allocated, up to 2^30 texels. The test `an unknown compression, a missing image and a bad filter are refused` pins a 2^20 by 2^20 header with a one-byte `IDAT` |
 | A palette index past the populated palette | `BadPalette` |
 | Memory exhausted while inflating or allocating the image, or more than 2^30 texels (4 GiB of RGBA8) | `OutOfMemory`, not `InvalidData`. A legal image can be larger than memory, which is the caller's condition rather than a malformed file's. The ceiling is applied before the buffer is allocated, including when the allocator would overcommit. The test `a picture past 4 GiB of RGBA is refused before allocation` pins a 65536 by 16385 header whose `IDAT` passes the expansion check |

@@ -65,15 +65,10 @@ Without the flag the tool treats the input as linear data and averages the
 stored samples. The format mappings are in the
 [container contract](../contracts/containers.md).
 
-`--alpha-from FILE` is a second read of the same PNG reader, and it exists
-because upstream's tool has `-a`: the mask's green channel becomes the source's
-alpha over the shared top-left area. It is applied after the source is decoded
-and before `--flip-y` and mip generation, which is upstream's order, so a mask
-is pasted unflipped and then moves with the picture. The green channel is the
-one upstream reads; keeping that rather than "the mask's alpha" is what lets a
-grey or RGB mask stand in for an alpha channel, and it is the documented
-contract in [`../contracts/png-input.md`](../contracts/png-input.md) rather than
-an accident of the reader.
+`--alpha-from FILE` follows upstream's `-a` and uses the mask's green channel.
+That lets a grey or RGB mask supply alpha. The
+[PNG contract](../contracts/png-input.md#the-alpha-mask) defines the mask
+coverage, processing order and output collision checks.
 
 The container is 2D, one surface, no arrays, cubemaps or supercompression.
 The shipped pixel formats are BC1, BC3, BC4, BC5 and BC7. They landed as BC7
@@ -87,9 +82,11 @@ paletted sprite needs no conversion tool. PPM would be easy but untested by
 any real use; the committed PNG fixtures are generated once and are stable.
 
 One DDS writer with a DX10 header is less code and less ambiguity than the
-upstream's DX9/DX10 split, and every current DDS reader accepts it. KTX2 is
-the Khronos container in active use and carries the Vulkan format explicitly;
-KTX1 is legacy.
+upstream's DX9/DX10 split. The reader must support both the DX10 header and
+the selected format. The [container contract](../contracts/containers.md#validation)
+records the independent reader checks and their limits. KTX2 is the Khronos
+container in active use and carries the Vulkan format explicitly. KTX1 is
+legacy.
 
 Mip averages in linear light because averaging gamma-encoded values darkens
 the result. Alpha is not gamma-encoded, so it averages linearly even in an

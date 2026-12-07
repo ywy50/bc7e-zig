@@ -29,9 +29,10 @@ it runs on?
 
 Option 2. On x86-64, `build.zig` links separate v2 and v3 kernels for the
 feature levels the build target does not already guarantee. The first bulk
-encode picks the last usable kernel in `build`, `base`, `v2`, `v3` order. This
-is the vector work [decision 0002](0002-scalar-port-first.md) deferred until a
-profile justified it.
+encode or an explicit `bc7e.init` call picks and caches the last usable kernel
+in `build`, `base`, `v2`, `v3` order. `bc7e.compressBlock` uses the build's own
+code. This is the vector work [decision 0002](0002-scalar-port-first.md)
+deferred until a profile justified it.
 
 ## Reasons
 

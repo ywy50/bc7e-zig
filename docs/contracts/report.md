@@ -136,9 +136,12 @@ file of PNG paths, one per line with leading and trailing spaces, tabs and
 carriage returns trimmed and blank lines skipped, so a CRLF listing reads the
 same as an LF one. A leading UTF-8 or UTF-16 BOM is the file's encoding, not
 part of the first path; anything else is taken as path bytes, with no Unicode
-normalization. It encodes each picture once at each of the fifteen
-lambdas the original sweeps — 0.01, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0,
-1.5, 2.0, 3.0, 4.0, 5.0, 6.0. It writes the original's `graph5.csv` shape:
+normalization. It base-encodes each picture once and runs RDO on a fresh copy
+of those blocks for each of the fifteen lambdas the original sweeps — 0.01,
+0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0.
+All sweep lambdas are positive, so BC7 uses the linear metric throughout,
+as a single encode does at each of those lambdas. It writes the original's
+`graph5.csv` shape:
 
 ```
 lambda, avg_rate, avg_psnr,one.png Rate, one.png PSNR,...
@@ -171,16 +174,15 @@ do to a single run.
 `--csv FILE` is the original's `-vFILE`: it appends one line per successful run,
 `lambda,rate,psnr`, six decimals, with the same rate and the same pooled figure
 the sweep quotes — the colour channels when the format carries them, its own
-channels otherwise. `FILE` may be `-` for stdout, as it may for `--report` and
-`--sweep`, and that row is the whole of stdout unless `--report -` follows it
-with the report. Anything else is a file, appended to positionally. The read of the
-file's size and the write of the row are one critical section under an
-exclusive lock, because two batch runs that both observed size N would both
-write at N and one row would be lost; a filesystem that reports
-`FileLocksUnsupported` still gets the row, with a warning that concurrent runs
-sharing it may lose one. A run adds a row rather than rewriting the file, and
-rows from many runs accumulate into one log. A CSV path that aliases the input,
-alpha mask, container or unpacked PNG is refused. The input and container
+channels otherwise. `--csv -` sends the row to stdout. The
+[CLI contract](cli.md#calling-it) defines the order when a report also goes
+to stdout. For a file, the tool reads the size and appends the row at that
+offset under an exclusive lock. Concurrent runs that both observed size N
+would otherwise write at N and lose one row.
+A filesystem that reports `FileLocksUnsupported` still gets the row, with a
+warning that concurrent runs sharing it may lose one. Rows from many runs
+accumulate into one log. A CSV path that aliases the input, alpha mask,
+container or unpacked PNG is refused. The input and container
 collisions are reported as `CsvIsInput` and `CsvIsOutput`, respectively.
 When `--csv` and `--report` name the same file, the run exits 2 with
 `ReportIsCsv`.
@@ -206,10 +208,12 @@ to this port's: `1.000000,9.250000,21.576538` against
 - The sweep takes the same care: its listing and every picture and mask it reads
   are compared against the CSV it writes, which is created without truncation
   and emptied only after the check passes.
-- Regular unpack, report and sweep files are locked from truncation through
-  writing and any short-write cleanup. Concurrent runs opening the same file,
-  including through different links, write one complete replacement at a time.
-  A lock failure leaves the previous contents intact and exits 5.
+- Where locks are supported, regular unpack, report and sweep files are locked
+  from truncation through writing and any short-write cleanup. Concurrent runs
+  opening the same file, including through different links, write one complete
+  replacement at a time. `FileLocksUnsupported` produces a warning and the
+  write proceeds unlocked. Other lock failures leave the previous contents
+  intact and exit 5.
 - The report is written after the container (and the unpacked PNG, if asked
   for), so a report that fails to write never leaves a container that was not
   written; the run exits 5 naming the report path.

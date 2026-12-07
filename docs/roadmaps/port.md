@@ -45,10 +45,12 @@ next step starts.
    quality cost.
 6. **RDO for every format.** ERT, the rate model and `rdo_bc_encoder.cpp`'s
    per-format orchestration, with the upstream lambda, lookback and
-   smooth-block parameters. **Ends when:** for every format, the RDO output is
-   smaller under zstd and deflate than the non-RDO output at the same lambda,
-   the quality cost is recorded, and the bytes match upstream `bc7enc -z`
-   at the same thread count (`-zt` when the pass is sequential;
+   smooth-block parameters. **Ends when:** on the 70x46 photographic test image,
+   lambda 1.0 makes each format's payload smaller under zstd and deflate than
+   the encode with RDO disabled, and the PSNR change is recorded. The
+   [step 6 measurements](../handoffs/2026-11-15-step-6-rdo.md#rate-and-quality)
+   record that comparison. The RDO bytes must also match upstream `bc7enc -z`
+   at the same lambda and thread count (`-zt` when the pass is sequential;
    [decision 0006](../decisions/0006-scope-remainder.md)).
 
 ## Out of scope

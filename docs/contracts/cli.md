@@ -40,7 +40,7 @@ bc7enc --preset basic --mips --srgb texture.png -o texture.ktx2
 | 2 | usage | An argument was wrong, a value was missing, or an output aliases an input or another output. The tool prints usage. An [alias refusal](report.md#guarantees) can leave an empty output file |
 | 3 | cannot read | An input file could not be opened or read: missing, a directory, no permission |
 | 4 | cannot decode | An input was read but cannot be used: not a PNG the reader accepts ([`png-input.md`](png-input.md)), or a sweep listing with no picture in it |
-| 5 | cannot write | An output file could not be created or written |
+| 5 | cannot write | An output file could not be created or written, or writing a report, CSV row or sweep CSV to stdout failed |
 
 The codes are `tool.Exit` in `src/tool.zig`. `tools/cli-checks.sh` pins one
 case or more for each of 0, 2, 3, 4 and 5, and requires every hostile argument
