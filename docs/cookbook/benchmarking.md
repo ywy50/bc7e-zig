@@ -170,8 +170,8 @@ compressing time the tool reports, the whole run's wall time and its processor
 time. A third argument sets the thread count, and the PSNR run uses that same
 count. A count above four times the CPU count is refused: the encoders would
 run fewer workers and the row would not be that count. The table is withheld
-unless every preset produced a row. A row with no wall or processor time,
-or a compress time of 0 ms, is not a row.
+unless every preset produced a row. Each timed encode must write a nonempty
+texture and report wall and processor times and a nonzero compress time.
 
 ```bash
 tools/bench-presets.sh picture.png
