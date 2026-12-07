@@ -160,6 +160,11 @@ written, the run exits 5 naming the PNG and the container remains.
   is `OutOfMemory` before allocation. That is 4 GiB of RGBA8, a 32768x32768
   texture, and it holds even when the `IDAT` is long enough to pass the
   expansion check.
+- The required scanline bytes must also fit within deflate's maximum
+  expansion of 1032 bytes per compressed byte. The reader rejects an
+  impossible layout with `InvalidData` before allocating pixels.
+  The test `a PNG whose scanlines exceed deflate expansion is refused before
+  allocation` covers a 16-bit RGBA header that passes the pixel-count check.
 - The decoder writes RGBA texels as it decodes each scanline. If the stream
   stops early, the decoder releases the buffer without touching texels in
   the missing scanlines. The test `a short PNG stream leaves undecoded

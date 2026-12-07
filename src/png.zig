@@ -45,6 +45,10 @@ const ColorType = enum(u8) {
 /// a host that overcommits, which can kill this process and others.
 const max_pixel_count: usize = 1 << 30;
 
+// A deflate match emits at most 258 bytes using at least one bit each for
+// its length and distance codes. Literals and stored bytes expand less.
+const max_deflate_expansion: usize = 1032;
+
 fn channels(color_type: ColorType) usize {
     return switch (color_type) {
         .grey, .palette => 1,
@@ -444,7 +448,6 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     if (color_type == .palette and palette_len > (@as(usize, 1) << @intCast(depth))) return error.BadPalette;
     if (idat_len == 0) return error.MissingChunk;
 
-    const expected = expectedRawSize(width, height, color_type, depth, interlaced);
     // Reject an RGBA allocation larger than this IDAT could possibly fill.
     // Deflate expands by at most 1032:1. The densest row this reader turns
     // into RGBA is 1-bit grey, eight texels to a byte once the filter byte is
@@ -457,6 +460,11 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     const max_pixels = std.math.mul(usize, idat_len, 16384) catch std.math.maxInt(usize);
     if (pixel_count > max_pixels) return error.InvalidData;
     if (pixel_count > max_pixel_count) return error.OutOfMemory;
+
+    // The pixel check allows for one-bit images. Check the actual scanline
+    // layout before allocating, including the filter bytes and Adam7 passes.
+    const expected = expectedRawSize(width, height, color_type, depth, interlaced);
+    if (expected > idat_len *| max_deflate_expansion) return error.InvalidData;
 
     const compressed = try joinIdat(temp, bytes[idat_start..idat_end], idat_len);
 
@@ -720,6 +728,24 @@ test "an unknown compression, a missing image and a bad filter are refused" {
     }
 }
 
+test "a PNG whose scanlines exceed deflate expansion is refused before allocation" {
+    var ihdr = oneTexelGreyHeader();
+    std.mem.writeInt(u32, ihdr[0..4], 256, .big);
+    std.mem.writeInt(u32, ihdr[4..8], 128, .big);
+    ihdr[8] = 16;
+    ihdr[9] = @backingInt(ColorType.rgba);
+
+    var png_bytes: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&png_bytes);
+    try out.writeAll("\x89PNG\r\n\x1a\n");
+    try writeChunk(&out, "IHDR", &ihdr);
+    // Two bytes pass the pixel-count check but cannot supply these scanlines.
+    try writeChunk(&out, "IDAT", "\x78\x01");
+    try writeChunk(&out, "IEND", "");
+
+    try std.testing.expectError(error.InvalidData, decode(std.testing.failing_allocator, out.buffered()));
+}
+
 test "a short PNG stream leaves undecoded texels untouched" {
     var png_bytes: [64]u8 = undefined;
     var out: std.Io.Writer = .fixed(&png_bytes);
@@ -741,7 +767,8 @@ test "a picture past 4 GiB of RGBA is refused before allocation" {
     const width: u32 = 1 << 16;
     const at_limit: u32 = 1 << 14;
     const over_limit = at_limit + 1;
-    const idat_len = @as(usize, width) * over_limit / 16384;
+    const raw_size = @as(usize, over_limit) * (1 + @as(usize, width));
+    const idat_len = (raw_size + max_deflate_expansion - 1) / max_deflate_expansion;
     const idat = try allocator.alloc(u8, idat_len);
     defer allocator.free(idat);
     @memset(idat, 0);
