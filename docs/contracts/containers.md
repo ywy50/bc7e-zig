@@ -138,10 +138,10 @@ block that precedes the DFD or runs past the file, a DFD that overlaps the level
 index or runs past the file, a DFD whose own size disagrees with the header's,
 a DFD whose length or shape does not describe the format `vkFormat` names, and
 a format they have no block to read. They do not read the individual level
-index entries, so a caller that reads a level checks that entry's offset and
-length itself — `psnr` requires the offset to start after the metadata the
-header declares and to be 8-byte aligned, as the KTX2 spec requires — and they
-do not verify level payloads.
+index entries or verify level payloads. `psnr` checks the entry's offset and
+length before reading a level. The offset must start after the declared
+metadata and align to the format's block size (8 bytes for BC1/BC4, 16 bytes
+for BC3/BC5/BC7).
 
 ## Validation
 

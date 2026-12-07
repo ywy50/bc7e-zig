@@ -637,11 +637,15 @@ pub fn reduceEntropy(
   block through this path.
 - **Scales.** `block_mse_scales`, when given and at least `num_blocks` long,
   overrides the computed smooth-block scale for entries greater than zero.
-  At a zero smoothness threshold, a flat block has normalized deviation 0
-  and a varying block has normalized deviation 1. These are the limits
-  as the threshold approaches zero from above. The test
+  At `max_smooth_block_std_dev` zero, a flat block has normalized deviation 0
+  and a varying block has normalized deviation 1. These are the limits as the
+  threshold approaches zero from above, selecting the full smooth-block scale
+  and the 1.0 interpolation endpoint, respectively. The test
   "ERT scores flat blocks with a zero smoothness threshold" pins a BC4 match
   that removes one code of error from each texel of the second block.
+  The test "a zero smoothness threshold keeps exact matches for flat blocks"
+  checks the same replacement at positive and negative zero and at the
+  smallest CLI threshold (0.000125).
 - **Out-params.** `total_modified` is incremented once per block written and is
   not reset, as upstream does; the caller starts it at zero.
 - **No allocation and no I/O.** The hash table and work buffers are on the

@@ -147,10 +147,9 @@ fn payloadAtLevel(file: []const u8, format: Format, w: usize, h: usize, level: u
         // Compare without adding: a crafted header can put both near 2^64,
         // and `offset + length` would trap instead of being refused.
         if (offset > file.len or length > file.len - offset) return error.Truncated;
-        // The payload must start after the metadata the header declares, on
-        // the 8-byte boundary the spec gives a level offset. Without the lower
-        // bound a crafted index could point the measurement at the header.
-        if (offset < header.base_data or offset % 8 != 0) return error.BadOffset;
+        // The payload starts after the metadata, on a boundary aligned to
+        // the format's block size (8 or 16 bytes for the formats read here).
+        if (offset < header.base_data or offset % payloadBlockBytes(format) != 0) return error.BadOffset;
         return file[offset..][0..length];
     }
 
@@ -779,9 +778,15 @@ test "a KTX2 is read from its level 0 index entry, which is stored last" {
     // has to start after the level index, the DFD and any key/value block.
     std.mem.writeInt(u64, crafted[bc7enc.ktx2.header_size..][0..8], 0, .little);
     try testing.expectError(error.BadOffset, levelPayload(crafted, .bc7, 8, 8));
-    // Level offsets are 8-byte aligned.
+    // Offsets with arbitrary byte alignment are refused.
     const base = bc7enc.ktx2.parseHeader(out.written()) catch unreachable;
     std.mem.writeInt(u64, crafted[bc7enc.ktx2.header_size..][0..8], base.base_data + 2, .little);
+    try testing.expectError(error.BadOffset, levelPayload(crafted, .bc7, 8, 8));
+
+    // Eight bytes before the real offset is still within the level data,
+    // but would read half a block from the preceding mip.
+    const offset = std.mem.readInt(u64, out.written()[bc7enc.ktx2.header_size..][0..8], .little);
+    std.mem.writeInt(u64, crafted[bc7enc.ktx2.header_size..][0..8], offset - 8, .little);
     try testing.expectError(error.BadOffset, levelPayload(crafted, .bc7, 8, 8));
 }
 

@@ -473,6 +473,7 @@ pub fn reduceEntropy(
 
         const max_std_dev = computeBlockMaxStdDev(p_pixels.ptr, block_width, block_height, num_comps);
 
+        // At zero threshold, use the normalized deviation's limit from above.
         const yl: f32 = if (params.max_smooth_block_std_dev > 0.0)
             clampf(max_std_dev / params.max_smooth_block_std_dev, 0.0, 1.0)
         else if (max_std_dev == 0.0)
@@ -1817,6 +1818,23 @@ test "a bad lambda is refused before a threaded level starts" {
 }
 
 const testing = std.testing;
+
+test "a zero smoothness threshold keeps exact matches for flat blocks" {
+    const exact = [8]u8{ 40, 40, 0, 0, 0, 0, 0, 0 };
+    const approximate = [8]u8{ 41, 41, 0, 0, 0, 0, 0, 0 };
+    const expected = exact ++ exact;
+    const pixels: [32]Rgba = @splat(.{ 40, 0, 0, 255 });
+
+    for ([_]f32{ 0.000125, 0.0, -0.0 }) |threshold| {
+        var blocks = exact ++ approximate;
+        const modified = try applyLevel(testing.allocator, &blocks, &pixels, 2, 1, .bc4, .{
+            .lambda = 1.0,
+            .max_smooth_block_std_dev = threshold,
+        }, .{});
+        try testing.expectEqual(@as(u32, 1), modified);
+        try testing.expectEqualSlices(u8, &expected, &blocks);
+    }
+}
 
 test "the scale helper rejects an impossible grid without overflowing" {
     const empty: []const Rgba = &.{};
