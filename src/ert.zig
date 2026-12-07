@@ -1486,19 +1486,15 @@ pub fn applyLevel(
     // and a return after it must not join again.
     errdefer for (workers[0..spawned]) |t| t.join();
 
-    var p: usize = 0;
+    // The threading threshold exceeds the worker cap, so each range is nonempty.
+    const count: u32 = num_blocks / @as(u32, @intCast(threads));
     var first: u32 = 0;
-    while (p + 1 < threads) : (p += 1) {
-        const count: u32 = num_blocks / @as(u32, @intCast(threads));
-        if (count != 0) {
-            workers[spawned] = try std.Thread.spawn(.{}, Job.run, .{ &job, p, first, count });
-            spawned += 1;
-        }
+    while (spawned < workers.len) : (spawned += 1) {
+        workers[spawned] = try std.Thread.spawn(.{}, Job.run, .{ &job, spawned, first, count });
         first += count;
     }
-    const tail: u32 = num_blocks - first;
-    if (tail != 0) Job.run(&job, threads - 1, first, tail);
-    for (workers[0..spawned]) |t| t.join();
+    Job.run(&job, threads - 1, first, num_blocks - first);
+    for (workers) |t| t.join();
     spawned = 0;
 
     var total: u32 = 0;
