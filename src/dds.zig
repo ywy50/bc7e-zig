@@ -136,6 +136,7 @@ pub fn parseHeader(bytes: []const u8) !Header {
     const dxgi_format = std.mem.readInt(u32, bytes[128..132], .little);
     const dimension = std.mem.readInt(u32, bytes[132..136], .little);
     const misc_flag = std.mem.readInt(u32, bytes[136..140], .little);
+    const caps2 = std.mem.readInt(u32, bytes[112..116], .little);
     const array_size = std.mem.readInt(u32, bytes[140..144], .little);
     const linear_size = std.mem.readInt(u32, bytes[20..24], .little);
 
@@ -148,9 +149,9 @@ pub fn parseHeader(bytes: []const u8) !Header {
     if (dimension != 3) return error.Unsupported; // TEXTURE2D
     if (array_size != 1) return error.Unsupported;
     if (depth != 0) return error.Unsupported; // not a volume texture
-    // D3D10_RESOURCE_MISC_TEXTURECUBE: one face can be a cube face, but the
-    // header claims a single 2D surface, and a cube map's levels are six.
-    if (misc_flag & 0x4 != 0) return error.Unsupported;
+    // Reject D3D10_RESOURCE_MISC_TEXTURECUBE as well as the DDSCAPS2_CUBEMAP
+    // and individual face bits in the legacy header.
+    if (misc_flag & 0x4 != 0 or caps2 & 0xfe00 != 0) return error.Unsupported;
     // dwPitchOrLinearSize is the first level's payload for a block-compressed
     // texture, which is what every format here is.
     if (linear_size != levelSize(format, width, height)) return error.BadHeader;
@@ -243,6 +244,13 @@ test "the header parser rejects fields a reader would trust" {
     // rest of the header describes.
     std.mem.writeInt(u32, bytes[136..140], 0x4, .little);
     try std.testing.expectError(error.Unsupported, parseHeader(&bytes));
+    @memcpy(&bytes, good[0..data_offset]);
+
+    // The legacy caps still declare cube maps and faces in a DX10 header.
+    for ([_]u32{ 0x200, 0x400 }) |caps2| {
+        std.mem.writeInt(u32, bytes[112..116], caps2, .little);
+        try std.testing.expectError(error.Unsupported, parseHeader(&bytes));
+    }
     @memcpy(&bytes, good[0..data_offset]);
 
     // dwPitchOrLinearSize is the first level's byte count: 4x4 blocks of 16.

@@ -661,6 +661,26 @@ if [ -c /dev/full ]; then
 else
     echo "SKIP output-dev-full: /dev/full is not a character device"
 fi
+write_only="$work/write-only.dds"
+printf 'previous output\n' >"$write_only"
+chmod 0200 "$write_only"
+if [ -w "$write_only" ] && [ ! -r "$write_only" ]; then
+    fail_before_write_only=$fail
+    check output-write-only 0 stdout "level(s)" --mips --srgb "$png" -o "$write_only"
+    if [ "$fail" -eq "$fail_before_write_only" ]; then
+        if [ ! -w "$write_only" ] || [ -r "$write_only" ]; then
+            echo "FAIL output-write-only: write-only permissions changed"
+            fail=$((fail + 1))
+        fi
+        chmod u+r "$write_only"
+        if ! cmp -s "$work/mips.dds" "$write_only"; then
+            echo "FAIL output-write-only: the container bytes differ"
+            fail=$((fail + 1))
+        fi
+    fi
+else
+    echo "SKIP output-write-only: write-only permissions are not enforced"
+fi
 if [ "$(uname -s)" = Linux ]; then
     printf '%s\n' "$png" >"$work/write-limit.list"
     status=0
