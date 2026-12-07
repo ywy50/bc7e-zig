@@ -479,7 +479,10 @@ pub fn reduceEntropy(
             0.0
         else
             1.0;
-        var smooth_block_mse_scale = lerp(params.smooth_block_max_mse_scale, 1.0, yl * yl);
+        var smooth_block_mse_scale = if (yl == 1.0)
+            1.0
+        else
+            lerp(params.smooth_block_max_mse_scale, 1.0, yl * yl);
 
         if (block_mse_scales) |scales| {
             if (scales[block_index] > 0.0) {
@@ -2068,6 +2071,27 @@ test "ERT scores flat blocks with a zero smoothness threshold" {
         try std.testing.expectEqual(@as(u32, 1), modified);
         try std.testing.expectEqualSlices(u8, &base[0], &blocks[1]);
     }
+}
+
+test "ERT keeps the distortion cost for varying blocks at a large smooth scale" {
+    const base = [2][8]u8{
+        .{ 105, 105, 0, 0, 0, 0, 0, 0 },
+        .{ 100, 100, 0, 0, 0, 0, 0, 0 },
+    };
+    var blocks = base;
+    var pixels: [32]Rgba = @splat(.{ 105, 0, 0, 255 });
+    for (pixels[16..], 0..) |*pixel, i| pixel[0] = if (i % 2 == 0) 99 else 101;
+
+    const settings = Settings{
+        .lambda = 0.1,
+        .smooth_scale = 33_554_432,
+        .custom_smooth_scale = true,
+        .max_smooth_block_std_dev = 0.5,
+    };
+    _ = try applyLevel(testing.allocator, std.mem.asBytes(&blocks), &pixels, 2, 1, .bc4, settings, .{});
+    var values: [16]u8 = undefined;
+    decode.decodeBc4Values(&blocks[1], &values);
+    try testing.expectEqual(@as([16]u8, @splat(100)), values);
 }
 
 test "invalid arguments are rejected before any work" {

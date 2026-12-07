@@ -656,6 +656,11 @@ pub fn reduceEntropy(
   two flat BC4 blocks whose initial encodings are exact produce the same
   bytes and one modification at zero and at 0.000125. Before the zero-threshold
   guard, the flat block's score became NaN and the pass made zero modifications.
+  Blocks whose deviation reaches the threshold use the exact 1.0 endpoint.
+  With a smooth scale of 33,554,432, the original interpolation rounds this
+  endpoint to zero in `f32`. The test "ERT keeps the distortion cost for
+  varying blocks at a large smooth scale" pins a BC4 case where the zero
+  weight let a replacement raise mean squared error from 1 to 26.
 - **Out-params.** `total_modified` is incremented once per block written and is
   not reset, as upstream does; the caller starts it at zero.
 - **No allocation and no I/O.** The hash table and work buffers are on the
@@ -665,9 +670,9 @@ pub fn reduceEntropy(
   arguments and blocks return true.
 - **Exactness.** With the same blocks, pixels, parameters and callback, the
   output bytes and modified count match the pinned `ert.cpp` except in the
-  zero-threshold flat-block case above. The f32 operation order, the Deflate
-  cost tables, the `hash_hsieh` arithmetic, the 256-block hash reset and the
-  always-compiled continue handling are kept.
+  zero-threshold flat-block and large-scale endpoint cases above. The remaining
+  f32 operation order, the Deflate cost tables, the `hash_hsieh` arithmetic,
+  the 256-block hash reset and the always-compiled continue handling are kept.
   `ERT_FAVOR_REP0_MATCHES` is 0 upstream, so REP0 matches are never favoured in
   the port either.
 

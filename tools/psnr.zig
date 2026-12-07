@@ -107,6 +107,7 @@ fn payloadAtLevel(file: []const u8, format: Format, w: usize, h: usize, level: u
         if (legacy != format) return error.FormatMismatch;
         const height = std.mem.readInt(u32, file[12..16], .little);
         const width = std.mem.readInt(u32, file[16..20], .little);
+        if (width == 0 or height == 0) return error.BadDimensions;
         // The legacy header has no field-size check at all; bound the walk.
         // A count past the chain the dimensions can halve to is the same lie
         // the DX10 parser refuses: the walk would otherwise treat bytes after
@@ -641,6 +642,13 @@ test "a legacy fourCC DDS mip level is read" {
     // A request for the missing 1x1 tail is within the dimensions but truncated.
     std.mem.writeInt(u32, file[28..32], 6, .little);
     try testing.expectError(error.Truncated, payloadAtLevel(&file, .bc1, 1, 1, 3));
+
+    // Halving a zero axis must not make the file look like a real mip chain.
+    std.mem.writeInt(u32, file[16..20], 0, .little);
+    try testing.expectError(error.BadDimensions, payloadAtLevel(&file, .bc1, 1, 4, 1));
+    std.mem.writeInt(u32, file[16..20], 8, .little);
+    std.mem.writeInt(u32, file[12..16], 0, .little);
+    try testing.expectError(error.BadDimensions, payloadAtLevel(&file, .bc1, 4, 1, 1));
 }
 
 test "a legacy DDS does not score padding as a level past the chain" {
