@@ -69,10 +69,10 @@ ms() {
     # clock read is arithmetic zero, and that zero would be kept as the fastest.
     local expect="$1"
     shift
-    local best=999999999 start end elapsed produced bytes
+    local best=999999999 start end sample elapsed bytes
     # The output path is the last argument in all six commands. Clear it
     # before starting the clock so each timed run has to produce its own file.
-    for produced in "$@"; do :; done
+    local produced="${!#}"
     for _ in 1 2 3; do
         rm -f "$produced" || return 1
         start=$("$clock_bin") || start=
@@ -81,18 +81,14 @@ ms() {
             return 1
         }
         end=$("$clock_bin") || end=
-        case "$start" in
-            ''|*[!0-9]*)
-                echo "bench: clock read failed; this time decides nothing" >&2
-                return 1
-                ;;
-        esac
-        case "$end" in
-            ''|*[!0-9]*)
-                echo "bench: clock read failed; this time decides nothing" >&2
-                return 1
-                ;;
-        esac
+        for sample in "$start" "$end"; do
+            case "$sample" in
+                ''|*[!0-9]*)
+                    echo "bench: clock read failed; this time decides nothing" >&2
+                    return 1
+                    ;;
+            esac
+        done
         # A missing or short file from a run that exited 0 is no sample.
         bytes=$(wc -c <"$produced") || {
             echo "bench: cannot verify $produced; this time decides nothing" >&2

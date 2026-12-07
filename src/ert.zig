@@ -382,7 +382,9 @@ pub fn reduceEntropy(
     user_data: ?*anyopaque,
     block_mse_scales: ?[]const f32,
 ) bool {
-    if (total_block_stride_in_bytes == 0 or block_size_to_optimize_in_bytes == 0) return false;
+    if (block_size_to_optimize_in_bytes < MIN_MATCH_LEN or
+        block_size_to_optimize_in_bytes > MAX_BLOCK_SIZE_IN_BYTES) return false;
+    if (total_block_stride_in_bytes < block_size_to_optimize_in_bytes) return false;
     // `block_index` runs up to `num_blocks - 1` and is cast to the `int`
     // upstream uses for the lookback window. `INT_MAX` is the last index that
     // fits; a larger count is refused rather than trapping on the cast.
@@ -392,7 +394,6 @@ pub fn reduceEntropy(
     if (!std.math.isFinite(params.max_allowed_rms_increase_ratio) or params.max_allowed_rms_increase_ratio <= 0) return false;
     if (!std.math.isFinite(params.max_smooth_block_std_dev) or params.max_smooth_block_std_dev < 0) return false;
     if (!std.math.isFinite(params.smooth_block_max_mse_scale) or params.smooth_block_max_mse_scale < 0) return false;
-    if (total_block_stride_in_bytes < block_size_to_optimize_in_bytes) return false;
     if (num_comps < 1 or num_comps > 4) return false;
 
     var i: u32 = num_comps;
@@ -408,9 +409,6 @@ pub fn reduceEntropy(
         params.color_weights[2] +% params.color_weights[3];
     if (total_color_weight == 0) return false;
     const one_over_total_color_weight: f32 = 1.0 / @as(f32, @floatFromInt(total_color_weight));
-
-    if (block_size_to_optimize_in_bytes < MIN_MATCH_LEN or
-        block_size_to_optimize_in_bytes > MAX_BLOCK_SIZE_IN_BYTES) return false;
 
     // The callback interface is fixed at 4x4 RGBA, so accept no more.
     const total_block_pixels_wide: u64 = @as(u64, block_width) * @as(u64, block_height);
@@ -433,9 +431,8 @@ pub fn reduceEntropy(
     const block_size: usize = block_size_to_optimize_in_bytes;
     const stride: usize = total_block_stride_in_bytes;
 
-    const total_blocks_to_check_wide: u32 = @max(1, params.lookback_window_size / total_block_stride_in_bytes);
-    if (total_blocks_to_check_wide > std.math.maxInt(i32)) return false;
-    const total_blocks_to_check: i32 = @intCast(total_blocks_to_check_wide);
+    // The stride is at least three bytes, so the quotient fits in i32.
+    const total_blocks_to_check: i32 = @intCast(@max(1, params.lookback_window_size / total_block_stride_in_bytes));
 
     var len_hist: [MAX_BLOCK_SIZE_IN_BYTES + 1]u32 = @splat(0);
     var second_len_hist: [MAX_BLOCK_SIZE_IN_BYTES + 1]u32 = @splat(0);

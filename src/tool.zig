@@ -325,17 +325,14 @@ fn exitFor(err: anyerror, kind: Exit) Exit {
 /// Print the version on stdout: the version and a newline, nothing else, so a
 /// caller can read it without parsing.
 pub fn printVersion(io: std.Io) !void {
-    var buffer: [512]u8 = undefined;
-    var file: std.Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
-    try file.interface.writeAll(@import("build_options").version ++ "\n");
-    try file.interface.flush();
+    try writeText(io, .stdout(), @import("build_options").version ++ "\n");
 }
 
-fn usage(io: std.Io, text: []const u8) !void {
+fn writeText(io: std.Io, file: std.Io.File, text: []const u8) !void {
     var buffer: [512]u8 = undefined;
-    var file: std.Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
-    try file.interface.writeAll(text);
-    try file.interface.flush();
+    var writer: std.Io.File.Writer = .initStreaming(file, io, &buffer);
+    try writer.interface.writeAll(text);
+    try writer.interface.flush();
 }
 
 /// True when stdout is a report or a CSV row. Status lines then go to stderr,
@@ -351,17 +348,10 @@ fn stdoutCarriesData(options: *const Options) bool {
 /// not turn a finished encode into exit 1 once that document is on stdout.
 fn statusLine(io: std.Io, text: []const u8, data_on_stdout: bool) !void {
     if (data_on_stdout) {
-        writeStderr(io, text) catch {};
+        writeText(io, .stderr(), text) catch {};
         return;
     }
-    try usage(io, text);
-}
-
-fn writeStderr(io: std.Io, text: []const u8) !void {
-    var buffer: [512]u8 = undefined;
-    var file: std.Io.File.Writer = .initStreaming(.stderr(), io, &buffer);
-    try file.interface.writeAll(text);
-    try file.interface.flush();
+    try writeText(io, .stdout(), text);
 }
 
 fn percent(part: u64, whole: u64) f64 {
@@ -615,7 +605,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                 files,
                 sweep_lambdas.len,
             });
-            try usage(init.io, line);
+            try writeText(init.io, .stdout(), line);
         }
     } else {
         var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buffer);
@@ -736,7 +726,7 @@ fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
 /// Exit 2. The usage text is part of that code: a caller branches on the code,
 /// and a closed stdout must not turn a bad argument into exit 1.
 fn failUsage(io: std.Io, comptime fmt: []const u8, args: anytype) noreturn {
-    usage(io, help_text) catch {};
+    writeText(io, .stdout(), help_text) catch {};
     printStderr(io, fmt, args);
     exit(.usage);
 }
@@ -1880,7 +1870,7 @@ pub fn run(init: std.process.Init) !void {
     };
     const options = switch (parsed) {
         .help => {
-            try usage(init.io, help_text);
+            try writeText(init.io, .stdout(), help_text);
             exit(.ok);
         },
         .version => {
@@ -2073,7 +2063,7 @@ pub fn run(init: std.process.Init) !void {
                     count_unit,
                     percent(modified, passes),
                 });
-                try writeStderr(init.io, rdo_line);
+                try writeText(init.io, .stderr(), rdo_line);
             }
         }
         if (options.rdo.debug_output and levels.len > 1) {
@@ -2084,7 +2074,7 @@ pub fn run(init: std.process.Init) !void {
                 count_unit,
                 percent(total_modified, total_passes),
             });
-            try writeStderr(init.io, rdo_line);
+            try writeText(init.io, .stderr(), rdo_line);
         }
     }
 
