@@ -223,8 +223,7 @@ fn check(
             try problems.append(try allocator.dupe(u8, "no '[Unreleased]: ...' link definition at the bottom"));
         }
         for (sections.items) |section| {
-            if (section.version == null and !section.unreleased) continue;
-            if (section.unreleased) continue;
+            if (section.version == null) continue;
             var found = false;
             for (links.items) |link| {
                 if (std.mem.eql(u8, link, section.name)) found = true;

@@ -1323,12 +1323,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !ParsedArgs {
         } else if (std.mem.eql(u8, arg, "--scalar-filterbank")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
-            options.scalar_filterbank = if (std.mem.eql(u8, args[i], "on"))
-                true
-            else if (std.mem.eql(u8, args[i], "off"))
-                false
-            else
-                return error.BadScalarFilterbank;
+            options.scalar_filterbank = parseOnOff(args[i]) orelse return error.BadScalarFilterbank;
             options.scalar_filterbank_set = true;
         } else if (std.mem.eql(u8, arg, "--scalar-mode6-only")) {
             options.scalar_mode6_only = true;
@@ -1388,13 +1383,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !ParsedArgs {
         } else if (std.mem.eql(u8, arg, "--bc45-hq")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
-            if (std.mem.eql(u8, args[i], "on")) {
-                options.bc45.hq = true;
-            } else if (std.mem.eql(u8, args[i], "off")) {
-                options.bc45.hq = false;
-            } else {
-                return error.BadBc45Hq;
-            }
+            options.bc45.hq = parseOnOff(args[i]) orelse return error.BadBc45Hq;
         } else if (std.mem.eql(u8, arg, "--bc45-modes")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;

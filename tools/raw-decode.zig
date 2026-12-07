@@ -27,11 +27,7 @@ pub fn main(init: std.process.Init) void {
 
 fn run(init: std.process.Init) !void {
     const arena = init.arena.allocator();
-    // Returning this from main prints Zig's error line instead of exiting 1.
-    const args = init.minimal.args.toSlice(arena) catch |err| {
-        writeStderrFmt(init.io, "raw-decode: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
+    const args = try init.minimal.args.toSlice(arena);
     if (args.len != 6) {
         writeStderr(init.io, "usage: raw-decode FORMAT VARIANT in.bin COUNT out.rgba\n");
         std.process.exit(2);
