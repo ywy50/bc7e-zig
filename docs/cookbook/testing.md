@@ -221,7 +221,8 @@ installed, zstd level 19, and prints the byte sizes and saving. PSNR comes
 from `tools/psnr.zig` with the channels the format carries: RGB for BC1, RGBA
 for BC3 and BC7, red for BC4 and red+green for BC5. It needs ImageMagick to
 decode the input, and builds the tool and the `psnr` harness in `ReleaseSafe`
-first. The current numbers are in the step 6 handoff.
+first. It prints the table after all six cases have sizes and PSNR. The
+current numbers are in the step 6 handoff.
 
 ## Regenerating the decoder fixtures
 
