@@ -824,6 +824,15 @@ pub fn computeBlockMseScales(
     // the dimensions times 16 overflow `usize`.
     if (total_blocks > block_pixels.len / 16) return error.LengthMismatch;
 
+    // Allocate the result first so freeing scratch leaves just the result
+    // in a stack allocator. The grid bound lets the indices use u32, with
+    // the same alignment as the scales even for an odd block count.
+    const scales = try allocator.alloc(f32, total_blocks);
+    errdefer allocator.free(scales);
+    const filled = try allocator.alloc(u32, total_blocks);
+    defer allocator.free(filled);
+    const stack = try allocator.alloc(u32, total_blocks);
+    defer allocator.free(stack);
     const mask = try allocator.alloc(u8, total_blocks);
     defer allocator.free(mask);
     const orig = try allocator.alloc(u8, total_blocks);
@@ -898,11 +907,6 @@ pub fn computeBlockMseScales(
 
     @memcpy(orig, mask);
 
-    const filled = try allocator.alloc(usize, total_blocks);
-    defer allocator.free(filled);
-    const stack = try allocator.alloc(usize, total_blocks);
-    defer allocator.free(stack);
-
     for (0..blocks_y) |by| {
         for (0..blocks_x) |bx| {
             const seed = by * blocks_x + bx;
@@ -916,7 +920,6 @@ pub fn computeBlockMseScales(
         }
     }
 
-    const scales = try allocator.alloc(f32, total_blocks);
     for (scales, orig) |*scale, m| {
         scale.* = if (m == 0) ultrasmooth_block_mse_scale else -1.0;
     }
@@ -947,8 +950,8 @@ fn floodFill(
     blocks_y: usize,
     seed_x: usize,
     seed_y: usize,
-    filled: []usize,
-    stack: []usize,
+    filled: []u32,
+    stack: []u32,
 ) u32 {
     const seed = seed_y * blocks_x + seed_x;
     if (mask[seed] != 0) return 0;
@@ -957,9 +960,9 @@ fn floodFill(
     var stack_len: usize = 0;
 
     mask[seed] = 255;
-    filled[count] = seed;
+    filled[count] = @intCast(seed);
     count += 1;
-    stack[0] = seed;
+    stack[0] = @intCast(seed);
     stack_len = 1;
 
     while (stack_len > 0) {
@@ -982,17 +985,18 @@ fn floodFill(
 
 fn visitMaskCell(
     mask: []u8,
-    filled: []usize,
-    stack: []usize,
+    filled: []u32,
+    stack: []u32,
     stack_len: *usize,
     count: *usize,
     index: usize,
 ) void {
     if (mask[index] != 0) return;
     mask[index] = 255;
-    filled[count.*] = index;
+    const index_u32: u32 = @intCast(index);
+    filled[count.*] = index_u32;
     count.* += 1;
-    stack[stack_len.*] = index;
+    stack[stack_len.*] = index_u32;
     stack_len.* += 1;
 }
 
@@ -1114,10 +1118,10 @@ const ChunkTemps = struct {
     green: ?[]Rgba = null,
 
     fn deinit(self: ChunkTemps, allocator: std.mem.Allocator) void {
-        if (self.scales) |s| allocator.free(s);
-        if (self.alpha) |s| allocator.free(s);
-        if (self.red) |s| allocator.free(s);
         if (self.green) |s| allocator.free(s);
+        if (self.red) |s| allocator.free(s);
+        if (self.alpha) |s| allocator.free(s);
+        if (self.scales) |s| allocator.free(s);
     }
 };
 
@@ -1376,6 +1380,11 @@ pub fn applyLevel(
         return applyRange(allocator, blocks, block_pixels, blocks_x, blocks_y, format, settings, bc1, null);
     }
 
+    // Allocate the handles before the scratch arrays so a stack allocator
+    // can reclaim the arrays and handles without padding between them.
+    const workers = try allocator.alloc(std.Thread, threads - 1);
+    defer allocator.free(workers);
+
     // Upstream computes the scales and the per-channel texels once for the
     // whole image and slices them per worker; so does this.
     var temps = ChunkTemps{};
@@ -1472,8 +1481,6 @@ pub fn applyLevel(
     };
 
     // Upstream's split: `total / threads` per worker, the remainder to the last.
-    const workers = try allocator.alloc(std.Thread, threads - 1);
-    defer allocator.free(workers);
     var spawned: usize = 0;
     // Cleared once the normal join has run: `Thread.join` consumes the handle,
     // and a return after it must not join again.
@@ -2398,9 +2405,32 @@ test "an RDO level rejects a zero-sized block grid in every format" {
     }
 }
 
+test "threaded BC5 RDO releases channel scratch after each call" {
+    const blocks_x = 64;
+    const blocks_y = 64;
+    const count = blocks_x * blocks_y;
+    const threads = 3;
+    const pixels = try testing.allocator.alloc(Rgba, count * 16);
+    defer testing.allocator.free(pixels);
+    @memset(pixels, .{ 0, 0, 0, 255 });
+
+    var blocks: [count * 16]u8 = @splat(0);
+    const capacity = 2 * count * 16 * @sizeOf(Rgba) + threads * @sizeOf(u32) + (threads - 1) * @sizeOf(std.Thread);
+    const alignment: std.mem.Alignment = comptime .fromByteUnits(@max(@alignOf(u32), @alignOf(std.Thread)));
+    const scratch = try testing.allocator.alignedAlloc(u8, alignment, capacity);
+    defer testing.allocator.free(scratch);
+    var fixed = std.heap.FixedBufferAllocator.init(scratch);
+
+    const settings = Settings{ .lambda = 1, .threads = threads, .skip_zero_mse_blocks = true };
+    for (0..2) |_| {
+        _ = try applyLevel(fixed.allocator(), &blocks, pixels, blocks_x, blocks_y, .bc5, settings, .{});
+    }
+    try testing.expectEqual(@as(usize, 0), fixed.end_index);
+}
+
 test "a later allocation failure frees the threaded pass buffers once" {
-    // Scales and channel buffers are owned by the pass before the worker
-    // scratch is allocated. Failing one of those later allocations must free
+    // Scales and channel buffers are owned by the pass before the modified
+    // counts are allocated. Failing one of the later allocations must free
     // each buffer once; an errdefer left armed after the hand-off frees it
     // twice, which the testing allocator reports.
     const blocks_x: u32 = 64;
@@ -2414,10 +2444,9 @@ test "a later allocation failure frees the threaded pass buffers once" {
     @memset(pixels, .{ 0, 0, 0, 255 });
 
     const settings = Settings{ .lambda = 1, .threads = 4 };
-    // `computeBlockMseScales` allocates 38 times (the returned slice is the
-    // last). The allocations after that are the ones the pass keeps, then the
-    // worker scratch. Stop before an index the call can satisfy: that would
-    // run the pass.
+    // The worker handles are allocated first, then the 38 allocations in
+    // `computeBlockMseScales`, then the alpha buffer and modified counts.
+    // Stop before an index the call can satisfy: that would run the pass.
     for ([_]struct { format: Format, start: usize, end: usize }{
         .{ .format = .bc3, .start = 37, .end = 41 },
         .{ .format = .bc5, .start = 0, .end = 4 },
@@ -2449,6 +2478,23 @@ test "an allocation failure in the threaded pass is returned, not leaked" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Harness.run, .{});
+}
+
+test "MSE scale calculation releases scratch before returning scales" {
+    const blocks_x = 5;
+    const blocks_y = 3;
+    const count = blocks_x * blocks_y;
+    const pixels: [count * 16]Rgba = @splat(.{ 0, 0, 0, 255 });
+    var scratch: [128]u32 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&scratch));
+    const allocator = fixed.allocator();
+
+    for (0..2) |_| {
+        const scales = try computeBlockMseScales(allocator, &pixels, blocks_x, blocks_y);
+        defer allocator.free(scales);
+        try testing.expectEqual(@as(usize, count * @sizeOf(f32)), fixed.end_index);
+    }
+    try testing.expectEqual(@as(usize, 0), fixed.end_index);
 }
 
 test "an allocation failure while computing the scales is returned, not leaked" {

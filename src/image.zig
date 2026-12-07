@@ -265,10 +265,15 @@ pub const MipChain = struct {
     levels: []Image,
 
     pub fn deinit(self: MipChain) void {
-        for (self.levels[1..]) |level| self.allocator.free(level.pixels);
+        freeMipPixels(self.allocator, self.levels[1..]);
         self.allocator.free(self.levels);
     }
 };
+
+fn freeMipPixels(allocator: std.mem.Allocator, levels: []const Image) void {
+    var remaining = std.mem.reverseIterator(levels);
+    while (remaining.next()) |level| allocator.free(level.pixels);
+}
 
 const max_mip_threads = 64;
 
@@ -349,7 +354,7 @@ pub fn generateMipsThreaded(
     const cpu_count = std.Thread.getCpuCount() catch 1;
 
     var made: usize = 0;
-    errdefer for (levels[1..][0..made]) |level| allocator.free(level.pixels);
+    errdefer freeMipPixels(allocator, levels[1..][0..made]);
 
     var level: usize = 1;
     while (level < count) : (level += 1) {
@@ -674,6 +679,26 @@ test "flipping a vertical gradient reverses its rows" {
     try flipVertically(&[_]Rgba8{}, 0, 0);
     try std.testing.expectError(error.LengthMismatch, flipVertically(&row, 3, 1));
     try std.testing.expectError(error.LengthMismatch, flipVertically(&row, 1, 3));
+}
+
+test "mip generation reclaims fixed-buffer storage on success and failure" {
+    var pixels: [8 * 8]Rgba8 = @splat(.{ 0, 0, 0, 255 });
+    const source = Image.init(8, 8, &pixels);
+    const capacity = 4 * @sizeOf(Image) + (16 + 4 + 1) * @sizeOf(Rgba8);
+    var scratch: [capacity]u8 align(@alignOf(Image)) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+
+    for (0..2) |_| {
+        const chain = try generateMips(fixed.allocator(), source, .linear);
+        chain.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
+
+    // The level table and the first two generated levels fit. The 1x1 level
+    // fails, so both completed levels and the table must be reclaimed.
+    var short = std.heap.FixedBufferAllocator.init(scratch[0 .. scratch.len - @sizeOf(Rgba8)]);
+    try std.testing.expectError(error.OutOfMemory, generateMips(short.allocator(), source, .linear));
+    try std.testing.expectEqual(@as(usize, 0), short.end_index);
 }
 
 test "an allocation failure while building mips is returned, not leaked" {
