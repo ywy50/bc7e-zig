@@ -3855,3 +3855,49 @@ test "a container publish preserves a file created after the destination check" 
     try publishRegularFile(io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels);
     try expectFileContents(tmp.dir, dest, staged.written());
 }
+
+test "a container publish preserves a file created after the absence check" {
+    const InjectCreate = struct {
+        fn create(dir: std.Io.Dir, path: []const u8) error{Unexpected}!void {
+            dir.writeFile(testing.io, .{ .sub_path = path, .data = "concurrent output", .flags = .{ .exclusive = true } }) catch return error.Unexpected;
+        }
+
+        fn rename(_: ?*anyopaque, from: std.Io.Dir, src: []const u8, to: std.Io.Dir, dest: []const u8) std.Io.Dir.RenameError!void {
+            try create(to, dest);
+            return from.rename(src, to, dest, testing.io);
+        }
+
+        fn renamePreserve(_: ?*anyopaque, from: std.Io.Dir, src: []const u8, to: std.Io.Dir, dest: []const u8) std.Io.Dir.RenamePreserveError!void {
+            try create(to, dest);
+            return from.renamePreserve(src, to, dest, testing.io);
+        }
+    };
+
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dest = "out.dds";
+    const identity = blk: {
+        const original = try tmp.dir.createFile(io, dest, .{ .read = true });
+        defer original.close(io);
+        break :blk try openFileIdentity(io, original);
+    };
+    try tmp.dir.deleteFile(io, dest);
+
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
+    var staged = std.Io.Writer.Allocating.init(testing.allocator);
+    defer staged.deinit();
+    try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
+
+    try publishRegularFile(io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels);
+    try expectFileContents(tmp.dir, dest, staged.written());
+    try tmp.dir.deleteFile(io, dest);
+
+    var vtable = io.vtable.*;
+    vtable.dirRename = InjectCreate.rename;
+    vtable.dirRenamePreserve = InjectCreate.renamePreserve;
+    const race_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    try testing.expectError(error.OutputChanged, publishRegularFile(race_io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, dest, "concurrent output");
+}

@@ -419,7 +419,10 @@ const MatchEntry = struct {
 
 var g_approx: Bc1Approx = .ideal;
 var g_initialized: bool = false;
-var g_init_mutex: std.atomic.Mutex = .unlocked;
+var table_lock: std.Io.RwLock = .init;
+// Only the futex operations are used. They work from the caller's threads
+// without starting an I/O worker pool.
+const lock_io = std.Io.Threaded.global_single_threaded.io();
 
 var g_unique4: [NUM_UNIQUE4][4]u8 = undefined;
 var g_unique3: [NUM_UNIQUE3][3]u8 = undefined;
@@ -575,10 +578,17 @@ fn computeSelectorFactors3(h: [3]u8, out: *[3]f32) void {
 /// starting BC1 or BC3 workers. They read the tables without acquiring the
 /// initialisation lock, so changing the mode while they encode is a data race.
 pub fn init(mode: Bc1Approx) void {
-    while (!g_init_mutex.tryLock()) std.atomic.spinLoopHint();
-    defer g_init_mutex.unlock();
+    initTables(mode);
+}
 
-    if (g_initialized and g_approx == mode) return;
+fn initTables(requested: ?Bc1Approx) void {
+    table_lock.lockUncancelable(lock_io);
+    defer table_lock.unlock(lock_io);
+
+    // A lazy initializer may have waited behind an explicit init. Keep the
+    // mode that was installed while it waited.
+    if (@atomicLoad(bool, &g_initialized, .monotonic) and (requested == null or requested.? == g_approx)) return;
+    const mode = requested orelse .ideal;
     g_approx = mode;
 
     const blob = @embedFile("rgbcx/tables.bin");
@@ -2475,14 +2485,15 @@ fn bc1LevelParams(level: u8, allow_3color: bool, transparent_black: bool, flags:
 }
 
 fn ensureInit() void {
-    // Reached once per block: the built case must not touch the lock.
-    if (!@atomicLoad(bool, &g_initialized, .acquire)) init(.ideal);
+    if (!@atomicLoad(bool, &g_initialized, .acquire)) initTables(null);
 }
 
 /// The low-level BC1 entry point: explicit flags, total orderings and
 /// optional forced selectors.
 pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_to_try: u32, total_orderings_to_try3: u32, force_selectors: ?*const [16]u8) [8]u8 {
     ensureInit();
+    table_lock.lockSharedUncancelable(lock_io);
+    defer table_lock.unlockShared(lock_io);
 
     // A BC1 selector is a 2-bit field. Upstream asserts this in its forced
     // selector path; a larger value would be truncated on write.
@@ -2971,6 +2982,8 @@ test "BC3 matches the upstream HQ encoder" {
 /// the three-colour mode when it is cheaper.
 pub fn encodeBc1SolidBlock(r: u32, g: u32, b: u32, allow_3color: bool) [8]u8 {
     ensureInit();
+    table_lock.lockSharedUncancelable(lock_io);
+    defer table_lock.unlockShared(lock_io);
     var block: [8]u8 = undefined;
     encodeBc1SolidBlockInto(&block, r, g, b, allow_3color);
     return block;
@@ -3329,9 +3342,49 @@ test "an encoder called before init builds the ideal tables itself" {
     init(.ideal);
     const expected = encodeBc1(18, &pixels, false, false);
 
-    g_initialized = false;
+    @atomicStore(bool, &g_initialized, false, .monotonic);
     defer init(.ideal);
     try std.testing.expectEqualSlices(u8, &expected, &encodeBc1(18, &pixels, false, false));
+}
+
+test "BC1 blocks use a complete approximation while tables are rebuilt" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+
+    const Probe = struct {
+        fn blocks() [65][8]u8 {
+            var output: [65][8]u8 = undefined;
+            for (output[0..64], 0..) |*block, i| {
+                block.* = encodeBc1SolidBlock(@intCast(i * 4), 72, 139, true);
+            }
+            const pixels = fixtureBlock(@embedFile("bc7e/fixtures/mixed_128x64.rgba"), 128, 10, 5);
+            output[64] = encodeBc1(10, &pixels, true, true);
+            return output;
+        }
+
+        fn rebuild(start: *std.Io.Event) void {
+            start.waitUncancelable(std.testing.io);
+            for (0..4) |_| {
+                init(.nvidia);
+                init(.ideal);
+            }
+        }
+    };
+
+    init(.nvidia);
+    const nvidia = Probe.blocks();
+    init(.ideal);
+    const ideal = Probe.blocks();
+    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&ideal), std.mem.asBytes(&nvidia)));
+
+    var start: std.Io.Event = .unset;
+    const writer = try std.Thread.spawn(.{}, Probe.rebuild, .{&start});
+    defer writer.join();
+    start.set(std.testing.io);
+    for (0..128) |_| {
+        for (Probe.blocks(), ideal, nvidia) |actual, a, b| {
+            try std.testing.expect(std.mem.eql(u8, &actual, &a) or std.mem.eql(u8, &actual, &b));
+        }
+    }
 }
 
 test "a BC3 block stores its alpha half first" {

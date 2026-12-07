@@ -158,18 +158,22 @@ there cost 89% of an ultrafast run on 32 threads
 so a caller cannot forget it; the explicit call remains for symmetry with
 upstream and to keep the first block's latency out of a timed loop.
 
-`rgbcx.init(mode)` is different: it rebuilds shared, mutable global tables.
-Call it once with the final approximation before any encoding thread starts.
-Reinitialising with a different mode while another thread encodes is a data
-race; the mutex only serialises the reinitialisers, not the readers. This
-matches upstream's global-state model and is the caller's responsibility.
+`rgbcx.init(mode)` selects the process-wide BC1 approximation. Rebuilding
+the tables takes an exclusive lock. BC1 and the colour half of BC3 use a
+shared lock for each block, so concurrent encodes can proceed together and
+each block uses one complete set of tables. Select the approximation before
+starting workers and keep it fixed for the batch when every block must use
+the same mode.
 
 BC1, BC3 and `encodeBc5Basic` initialise the tables with `.ideal` on first
-use when no explicit initialisation has happened. An explicit `init(mode)`
-before the workers start selects the approximation for BC1 and BC3. Basic
-BC5 enters the same initialisation path, but its blocks are two BC4 encodes
-and do not depend on the approximation. BC4 and the other BC5 entry points
-can run without initialising the tables.
+use when no explicit initialisation has happened. Lazy initialisation checks
+again under the exclusive lock and preserves any mode installed by an explicit
+`rgbcx.init(mode)` while it waited. An explicit call before the workers start
+selects the approximation for BC1 and BC3. Basic BC5 enters the same
+initialisation path, but its blocks are two BC4 encodes and do not depend on
+the approximation. BC4 and the other BC5 entry points can run without
+initialising the tables. Upstream requires explicit initialisation before
+encoding.
 
 
 ## Errors
