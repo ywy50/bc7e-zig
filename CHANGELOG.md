@@ -110,7 +110,8 @@ is the procedure.
 
 ### Fixed
 
-- Windows verifies staged DDS and KTX2 output through its readable file
+- Windows opens output files with the access needed for file identity and
+  type checks. It verifies staged DDS and KTX2 output through a readable
   handle before atomically publishing it.
 - The changelog checker rejects malformed release versions and dates that do
   not exist on the calendar. The release checksum manifest covers only the
