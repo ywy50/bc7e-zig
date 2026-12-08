@@ -34,9 +34,11 @@ The metric is `Metric.perceptual` or `Metric.linear`, replacing the upstream
 
 ## Guarantees
 
-- **Texels** are `[4]u8`, RGBA, row-major, top row first, with no padding
-  between rows. The pixel slice holds `block_count * 16` texels; the block
-  slice holds `block_count` blocks of 16 bytes.
+- **Texels** are `[4]u8` RGBA and are grouped into consecutive 4x4 blocks.
+  Within each block, texels are row-major with the top row first. For an
+  image stored as full scanlines, use `image.blockTexels` to gather the
+  blocks before calling the batch encoder. The pixel slice holds
+  `block_count * 16` texels and the output slice holds `block_count * 16` bytes.
 - **Block order** is row-major over the block grid.
 - **Purity.** A block's bytes depend only on its 16 texels and `params`.
   Two calls with the same input produce the same bytes, in any order, on any
@@ -48,11 +50,13 @@ The metric is `Metric.perceptual` or `Metric.linear`, replacing the upstream
   level and for ARM64.
 - **Kernels.** On x86-64 the module carries the encoder compiled for
   x86-64-v2 and x86-64-v3 wherever the build's own target does not guarantee
-  them, and the first call picks the highest the CPU supports
-  ([decision 0008](../decisions/0008-bc7e-kernels.md)). `bc7e.kernelName`
-  returns `build`, `base`, `v2` or `v3`; `base` is the build's own target without
-  safety checks, which a `ReleaseSafe` build links on every architecture. `OpaqueSettings`, `AlphaSettings` and `Params`
-  are `extern struct` so every kernel reads the same layout.
+  them. `init` and the batch encoders select and cache the highest usable
+  kernel. Direct calls to `compressBlock` use the current compilation's code.
+  `bc7e.kernelName` reports the batch choice as `build`, `base`, `v2` or `v3`.
+  A ReleaseSafe build links `base` on every architecture, compiled for the
+  build's target with safety checks disabled. `OpaqueSettings`, `AlphaSettings`
+  and `Params` are `extern struct` so every kernel reads the same layout.
+  See [decision 0008](../decisions/0008-bc7e-kernels.md).
 - **Partial blocks.** A caller whose image is not a multiple of four fills the
   edge itself; the library sees 16 texels per block. The tool repeats the last
   row and column.
@@ -109,12 +113,11 @@ are stated here because an undocumented difference would be a defect:
 - **A mode 3 cell packed as one colour, or through the average-colour path,
   keeps p-bits of zero.** The one-colour packers (`packMode24ToOneColor`) and the
   average-colour pack write endpoints, selectors and error but never the p-bits;
-  modes 2 and 4 have none, and mode 3 has two per endpoint, which
-  `encodeBc7Block` then writes from the result. Upstream reads those fields from
-  a result structure it never initialised there, so its bytes at those two p-bit
-  positions are whatever the register held. The port initialises them to zero,
-  which makes the output deterministic; a reader of such a block sees endpoints
-  at or next to the one-colour value, a shift of at most one quantisation step.
+  modes 2 and 4 have none, and mode 3 has one per endpoint, two per subset.
+  `encodeBc7Block` writes both bits for the subset from the result. Upstream
+  reads those bits from a result structure it never initialised there.
+  The port initialises them to zero for deterministic output. The decoded
+  endpoints are within one quantisation step of the one-colour value.
   The committed fixtures and the 623-case sweep match the reference, so the
   choice coincides with the reference build's output on those images.
 - **A mode 6 trial whose endpoints match keeps selector 0.** The 16-weight
@@ -148,30 +151,31 @@ undefined on error.
 
 `init()` builds the lookup tables the encoder uses to choose endpoint
 quantisation. It is idempotent and thread-safe in this port (upstream requires
-a single call before any worker starts), and once the tables exist it reads
-one atomic flag and returns: the encoders reach it for every block, and a lock
-there cost 89% of an ultrafast run on 32 threads
-([report](../reports/2026-11-17-bc7e-speed.md)). `compressBlocks` calls it if needed,
-so a caller cannot forget it; the explicit call remains for symmetry with
-upstream and to keep the first block's latency out of a timed loop.
+a single call before any worker starts). `compressBlock` checks readiness
+before encoding. Batch kernels check once per invocation before their block
+loop. When the tables are ready, the check reads one atomic flag. An earlier
+lock taken on every block cost 89% of an ultrafast run on 32 threads
+([report](../reports/2026-11-17-bc7e-speed.md)). The explicit call remains for
+symmetry with upstream and to keep the first block's latency out of a timed loop.
 
-`rgbcx.init(mode)` is different: it rebuilds shared, mutable global tables.
-Call it once with the final approximation before any encoding thread starts.
-Reinitialising with a different mode while another thread encodes is a data
-race; the mutex only serialises the reinitialisers, not the readers. This
-matches upstream's global-state model and is the caller's responsibility.
+`rgbcx.init(mode)` selects the process-wide BC1 approximation under an
+exclusive lock. The common tables and each mode's match tables are built
+once. BC1 and the colour half of BC3 take one atomic snapshot per block, so
+each block uses one complete set of tables. Select the approximation before
+starting workers and keep it fixed for the batch when every block must use
+the same mode.
 
-The BC1, BC3, BC4 and BC5 encoders call `init(.ideal)` themselves when no
-initialisation has happened yet, so a caller who forgets gets ideal tables
-rather than the zeroed tables upstream would read — upstream only asserts that
-`init` ran, and its tables are zero in a release build, which is not a byte
-sequence worth reproducing. This is a deliberate difference, and it only
-applies before the first `init`: after any explicit `init(mode)` the tables
-stay at that mode. A caller who wants another approximation (NVIDIA, AMD,
-ideal_round4) or a specific table build still calls `init` first, and must do
-so before starting workers. The automatic path is not a licence to skip that:
-two threads that both find the tables uninitialised can each build the ideal
-set, and an `init` racing them is the data race the paragraph above excludes.
+BC1, BC3 and `encodeBc5Basic` initialise the tables with `.ideal` on first
+use when no explicit initialisation has happened. Lazy initialisation checks
+again under the exclusive lock and preserves any mode installed by an explicit
+`rgbcx.init(mode)` while it waited. Basic BC5 enters the same initialisation
+path, and its blocks are two BC4 encodes independent of the approximation.
+BC4 and the other BC5 entry points can run without initialising the tables.
+Upstream requires explicit initialisation before encoding.
+
+The mode-change regression tests in `src/rgbcx.zig` exercise encoding
+concurrently with initialisation. ThreadSanitizer detected a race on the
+endpoint match table before the fix and passed the regression test after it.
 
 
 ## Errors
@@ -191,14 +195,12 @@ block uninitialised in both cases (its `opt_results` is never filled), so there
 is no upstream byte sequence to match; encoding it as mode 6 keeps the call
 total and matches what the scalar encoder's contract already promised.
 
-The allocation row is tested rather than asserted: `ert.applyLevel` on a level
-at the threading threshold, `bc7e.compressBlocksThreaded`,
-`image.generateMips`, `png.decode` and `png.encode` each run once per allocation
-with that allocation failing (`std.testing.checkAllAllocationFailures`, which
-fails the test if the call never fails or leaks). The PNG writer reports its
-failure through the writer it was given, so an allocation failure there arrives
-as `error.WriteFailed` rather than `error.OutOfMemory` — its own case accepts
-either and checks the free.
+Allocation-failure tests inject failures through the allocator passed to
+`ert.applyLevel`, `bc7e.compressBlocksThreaded`, `image.generateMips` and
+`png.decode`. For the decoder, this is the returned pixel buffer. Its
+temporary buffers use a separate arena. The `png.encode` tests distinguish
+an allocation failure while compressing (`error.OutOfMemory`) from a failure
+while writing the result to the caller's writer (`error.WriteFailed`).
 
 ## Stability
 
@@ -213,7 +215,7 @@ on the page named, so this is an inventory rather than a second statement:
 
 | Module | Public surface | Guarantees live in |
 |---|---|---|
-| `image` | `Image`, `Rgba8`, `ColorSpace`, `srgbToLinear`, `linearToSrgb`, `average4`, `extractBlock`, `blockTexels`, `generateMips`, `generateMipsThreaded`, `MipChain`, `flipVertically`, `applyAlphaFrom` | the mip policy in [decision 0004](../decisions/0004-tool-inputs-containers.md); `generateMipsThreaded` splits each level's rows over a thread count (0 is one per CPU, a CPU count of zero is one worker, and a request above 64 is capped there) and returns the chain `generateMips` does at every count, which the test `a mip chain is the same at every thread count` pins; `srgbToLinear` reads a 256-entry table tested bit for bit against the formula; `generateMips` rejects an image with a zero dimension as `EmptyImage` and a pixel count that does not match its dimensions as `LengthMismatch`; `blockTexels` rejects that same mismatched count, and a block grid whose texel count does not fit `usize`, as `LengthMismatch`; `flipVertically` reverses rows in place, is a no-op for an empty image or fewer than two rows, and returns `LengthMismatch` when the buffer length does not match; `applyAlphaFrom` pastes a mask's green channel into the source's alpha over the shared top-left area, returns the covered size, and checks both buffers' lengths the same way; `extractBlock` and `blockTexels` read the 4x4 blocks the encoders and the RDO pass share, repeating the image's last row and column where a block runs past the edge |
+| `image` | `Image`, `Rgba8`, `ColorSpace`, `srgbToLinear`, `linearToSrgb`, `average4`, `extractBlock`, `blockTexels`, `generateMips`, `generateMipsThreaded`, `MipChain`, `flipVertically`, `applyAlphaFrom` | the mip policy in [decision 0004](../decisions/0004-tool-inputs-containers.md); `generateMipsThreaded` splits each level's rows over a thread count (0 is one per CPU, a CPU count of zero is one worker, and a request above 64 is capped there) and returns the chain `generateMips` does at every count, which the test `a mip chain is the same at every thread count` pins; `srgbToLinear` reads a 256-entry compile-time table checked against the runtime formula with a relative tolerance of four times the `f32` machine epsilon; `generateMips` rejects an image with a zero dimension as `EmptyImage` and a pixel count that does not match its dimensions as `LengthMismatch`; `blockTexels` rejects that same mismatched count, and a block grid whose texel count does not fit `usize`, as `LengthMismatch`; `flipVertically` reverses rows in place, is a no-op for an empty image or fewer than two rows, and returns `LengthMismatch` when the buffer length does not match; `applyAlphaFrom` pastes a mask's green channel into the source's alpha over the shared top-left area, returns the covered size, and checks both buffers' lengths the same way; `extractBlock` and `blockTexels` read the 4x4 blocks the encoders and the RDO pass share, repeating the image's last row and column where a block runs past the edge |
 | `png` | `decode`, `DecodedImage`, `encode` | [`png-input.md`](png-input.md) |
 | `dds` | `Format`, `Level`, `Header`, `blockBytes`, `levelSize`, `linearSizeFits`, `validateChain`, `write`, `parseHeader`, `dxgiFormat`, `max_dimension` | [`containers.md`](containers.md) |
 | `ktx2` | `Level`, `Header`, `write`, `parseHeader`, `vkFormat`, `hasSrgbVariant`, `header_size`, `level_index_size`, `identifier_bytes` | [`containers.md`](containers.md) |
@@ -244,7 +246,10 @@ and `Texture.PNG` are still one file. On Windows a path whose final component is
 reserved device name (`CON`, `NUL`, `AUX`, `PRN`, `COM1`–`COM9`, `LPT1`–`LPT9`,
 with or without an extension) is refused before it is opened.
 
-The other functions return errors and allocate only through the allocator they are given.
+Allocation and ownership depend on the entry point. For example,
+`tool.encodeLevel` returns a caller-owned payload but uses a temporary arena
+for BC7 scratch storage. `png.decode` also uses a temporary arena and returns
+pixels owned by the caller.
 
 ## Scalar BC7
 
@@ -328,8 +333,9 @@ with `uber_level` 2, reduced entropy with the filterbank back on (the tool's
 the mode 1 p-bit bias at uber 2, quantised mode 6 endpoints with a mode 6 error
 weight, modes 1 and 6 without least squares, and a forced-alpha mode 7 run.
 
-`init()` builds the derived tables and is idempotent and thread-safe;
-`compressBlock` calls it. The published tables come from
+`init()` builds the derived tables and is idempotent and thread-safe.
+Single-block and batch calls check that the tables are ready before encoding
+starts. The published tables come from
 `src/bc7e/tables.zig`.
 
 `reducedEntropyParams(metric, has_alpha)` starts from the metric default and
@@ -637,15 +643,38 @@ pub fn reduceEntropy(
   block through this path.
 - **Scales.** `block_mse_scales`, when given and at least `num_blocks` long,
   overrides the computed smooth-block scale for entries greater than zero.
+  At `max_smooth_block_std_dev` zero, a flat block has normalized deviation 0
+  and a varying block has normalized deviation 1. These are the limits as the
+  threshold approaches zero from above, selecting the full smooth-block scale
+  and the 1.0 interpolation endpoint, respectively. The test
+  "ERT scores flat blocks with a zero smoothness threshold" pins a BC4 match
+  that removes one code of error from each texel of the second block.
+  The test "a zero smoothness threshold keeps exact matches for flat blocks"
+  checks the same replacement at positive and negative zero and at the
+  smallest CLI threshold (0.000125).
+  The test "zero smoothness threshold still scores flat blocks" checks that
+  two flat BC4 blocks whose initial encodings are exact produce the same
+  bytes and one modification at zero and at 0.000125. Before the zero-threshold
+  guard, the flat block's score became NaN and the pass made zero modifications.
+  Blocks whose deviation reaches the threshold use the exact 1.0 endpoint.
+  With a smooth scale of 33,554,432, the original interpolation rounds this
+  endpoint to zero in `f32`. The test "ERT keeps the distortion cost for
+  varying blocks at a large smooth scale" pins a BC4 case where the zero
+  weight let a replacement raise mean squared error from 1 to 26.
+  The test "rough BC4 blocks keep their distortion cost at a large smooth
+  scale" checks that a BC4 replacement keeps MSE at 121, where the zero
+  weight previously let it rise to 122.
 - **Out-params.** `total_modified` is incremented once per block written and is
   not reset, as upstream does; the caller starts it at zero.
 - **No allocation and no I/O.** The hash table and work buffers are on the
-  stack. Debug output, when enabled, goes to stderr.
+  stack. Debug output, when enabled, goes to stderr. An empty pass reports
+  0.00% for smooth blocks and second matches.
 - **Return value.** `false` means an argument was out of range or a block could
   not be decoded; nothing is claimed about the bytes in that case. Valid
   arguments and blocks return true.
-- **Exactness.** For the same blocks, pixels, parameters and callback, the
-  output bytes and the modified count are those of the pinned `ert.cpp`. The
+- **Exactness.** With the same blocks, pixels, parameters and callback, the
+  output bytes and modified count match the pinned `ert.cpp` except in the
+  zero-threshold flat-block and large-scale endpoint cases above. The remaining
   f32 operation order, the Deflate cost tables, the `hash_hsieh` arithmetic,
   the 256-block hash reset and the always-compiled continue handling are kept.
   `ERT_FAVOR_REP0_MATCHES` is 0 upstream, so REP0 matches are never favoured in
@@ -659,7 +688,9 @@ before the BC1, BC3-colour and BC7 calls.
 
 `applyLevel(allocator, blocks, block_pixels, blocks_x, blocks_y, format,
 settings, bc1_settings) !u32` is the whole post-process for one level and
-returns the number of blocks written. It is the function the tool calls:
+returns the number of blocks written. Both block-grid dimensions must be
+positive. A zero dimension returns `error.LengthMismatch` in every format,
+as tested in `src/ert.zig`. The tool calls it for these formats.
 
 | Format | What runs |
 |---|---|
@@ -754,6 +785,8 @@ Only step 4 is a difference from the C++ object: the buffers belong to the
 caller, so nothing is retained that the caller did not ask for. `applyLevel`
 allocates working storage for the pass — MSE scales for BC1, BC3 and BC7, and
 per-channel texel copies for BC3 and BC5 — and frees it before returning.
+Its return value counts writes across both component passes for BC3 and BC5,
+so one block can contribute two writes.
 
 ### Threads
 
@@ -779,13 +812,16 @@ settings are ignored and the sequential bytes come out.
 **A block the scoring decoder rejects** stops its range where it is: the blocks
 before it keep their new bytes, the rest of that range keeps the old ones, and
 the call still succeeds, on one thread and on many. Upstream ignores
-`reduce_entropy`'s return value, so this is its behaviour too. `applyLevel`
-returns an error only for an argument it cannot use, and it checks that before
-any range starts, so a threaded level does not report success after writing
-nothing. A non-finite or negative lambda, a non-positive RMS ratio, a negative
-smooth-block deviation, or a custom smooth scale that is non-finite or negative
-is `error.InvalidBlock`. The tool never passes a block its own encoder did not
-emit.
+`reduce_entropy`'s return value, so this is its behaviour too. The tool passes
+blocks produced by its own encoders.
+
+`applyLevel` validates the payload, grid and settings before starting any
+range. The lambda and smooth-block deviation must be finite and nonnegative,
+the RMS ratio must be finite and positive, and a custom smooth scale must be
+finite and nonnegative. Invalid values return `error.InvalidBlock`.
+Allocation and CPU-count lookup errors also propagate. If spawning a worker
+fails, the call joins workers already started and returns the spawn error.
+Those workers may already have modified their ranges.
 
 Two committed 256x256 fixtures per format pin the port to the reference: the
 same source encoded at `OMP_NUM_THREADS=1` and at `OMP_NUM_THREADS=4`, both of

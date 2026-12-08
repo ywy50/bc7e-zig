@@ -40,10 +40,13 @@ const ColorType = enum(u8) {
 
 /// Texels `decode` will allocate. 2^30 RGBA8 texels are 4 GiB, a 32768x32768
 /// texture. A larger count is `OutOfMemory` before the buffer exists. The
-/// expansion check still allows 16384 texels per IDAT byte, so a 1 GiB IDAT
-/// can name 2^44 texels (64 TiB). Filling that buffer faults the pages in on
-/// a host that overcommits, which can kill this process and others.
+/// expansion check only verifies that the IDAT is large enough to hold the
+/// scanlines. A valid stream can still expand to more than this cap.
 const max_pixel_count: usize = 1 << 30;
+
+// A deflate match emits at most 258 bytes using at least one bit each for
+// its length and distance codes. Literals and stored bytes expand less.
+const max_deflate_expansion: usize = 1032;
 
 fn channels(color_type: ColorType) usize {
     return switch (color_type) {
@@ -186,6 +189,7 @@ fn readInflated(reader: *std.Io.Reader, dest: []u8) error{InvalidData}!void {
 
 fn decodePass(
     reader: *std.Io.Reader,
+    checksum: *std.hash.Adler32,
     remaining: *usize,
     row_storage: []u8,
     prev: []u8,
@@ -211,11 +215,23 @@ fn decodePass(
     const prior = prev[0..rb];
     @memset(prior, 0);
 
+    const transparent_color: ?[3]u16 = switch (color_type) {
+        .grey => if (trns.len >= 2) .{ std.mem.readInt(u16, trns[0..2], .big), 0, 0 } else null,
+        .rgb => if (trns.len >= 6) .{
+            std.mem.readInt(u16, trns[0..2], .big),
+            std.mem.readInt(u16, trns[2..4], .big),
+            std.mem.readInt(u16, trns[4..6], .big),
+        } else null,
+        else => null,
+    };
+
     var j: usize = 0;
     while (j < height) : (j += 1) {
         const need = 1 + rb;
         if (need > remaining.*) return error.TruncatedData;
-        try readInflated(reader, row_storage[0..need]);
+        const scanline = row_storage[0..need];
+        try readInflated(reader, scanline);
+        checksum.update(scanline);
         remaining.* -= need;
         const filter = row_storage[0];
         const row = row_storage[1..][0..rb];
@@ -224,7 +240,7 @@ fn decodePass(
         for (0..width) |x| {
             const px = pass.x0 + x * pass.dx;
             const py = pass.y0 + j * pass.dy;
-            pixels[py * out_width + px] = try decodePixel(row, x, color_type, depth, palette, palette_len, trns);
+            pixels[py * out_width + px] = try decodePixel(row, x, color_type, depth, palette, palette_len, trns, transparent_color);
         }
         @memcpy(prior, row);
     }
@@ -238,15 +254,15 @@ fn decodePixel(
     palette: []const [3]u8,
     palette_len: usize,
     trns: []const u8,
+    transparent_color: ?[3]u16,
 ) !Rgba8 {
     switch (color_type) {
         .grey => {
             const raw = sampleAt(row, x, depth);
             const g = scaleSample(raw, depth);
             var alpha: u8 = 255;
-            if (trns.len >= 2) {
-                const key = std.mem.readInt(u16, trns[0..2], .big);
-                if (raw == key) alpha = 0;
+            if (transparent_color) |key| {
+                if (raw == key[0]) alpha = 0;
             }
             return .{ g, g, g, alpha };
         },
@@ -255,11 +271,8 @@ fn decodePixel(
             const raw_g = sampleAt(row, x * 3 + 1, depth);
             const raw_b = sampleAt(row, x * 3 + 2, depth);
             var alpha: u8 = 255;
-            if (trns.len >= 6) {
-                const kr = std.mem.readInt(u16, trns[0..2], .big);
-                const kg = std.mem.readInt(u16, trns[2..4], .big);
-                const kb = std.mem.readInt(u16, trns[4..6], .big);
-                if (raw_r == kr and raw_g == kg and raw_b == kb) alpha = 0;
+            if (transparent_color) |key| {
+                if (raw_r == key[0] and raw_g == key[1] and raw_b == key[2]) alpha = 0;
             }
             return .{
                 scaleSample(raw_r, depth),
@@ -303,6 +316,22 @@ fn validChunkType(name: []const u8) bool {
     return (name[2] & 0x20) == 0;
 }
 
+/// Join the payloads of a validated run of consecutive IDAT chunks.
+fn joinIdat(allocator: std.mem.Allocator, chunks: []const u8, length: usize) ![]const u8 {
+    if (chunks.len == 12 + length) return chunks[8..][0..length];
+
+    const joined = try allocator.alloc(u8, length);
+    var rest = chunks;
+    var written: usize = 0;
+    while (rest.len != 0) {
+        const size = readBe32(rest);
+        @memcpy(joined[written..][0..size], rest[8..][0..size]);
+        written += size;
+        rest = rest[12 + size ..];
+    }
+    return joined;
+}
+
 /// Decode a PNG file to RGBA8. Caller owns `DecodedImage.pixels`.
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     if (bytes.len < 8 or !std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return error.NotPng;
@@ -317,20 +346,17 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     var have_trns = false;
     var palette: [256][3]u8 = undefined;
     var palette_len: usize = 0;
-    // Concatenated IDAT bytes, the tRNS copy and the scanline buffers are
-    // discarded with this arena. The caller's allocator only receives the
-    // pixels: a process arena cannot free the inflated image once those
-    // pixels are its newest allocation, and would keep a second copy of it
-    // for the rest of the run.
+    // Keep the IDAT concatenation, tRNS copy and scanline buffers in scratch
+    // storage so they can all be released before returning the pixels, even
+    // when the caller uses an arena.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const temp = scratch.allocator();
     var trns: []const u8 = &.{};
 
-    var idat = std.array_list.Managed(u8).init(temp);
-    defer idat.deinit();
-    var idat_parts: usize = 0;
-    var only_idat: []const u8 = &.{};
+    var idat_start: usize = 0;
+    var idat_end: usize = 0;
+    var idat_len: usize = 0;
     var seen_iend = false;
     var seen_idat = false;
     var idat_closed = false;
@@ -398,18 +424,10 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
             trns = try temp.dupe(u8, data);
         } else if (std.mem.eql(u8, chunk_type, "IDAT")) {
             if (idat_closed) return error.BadChunkOrder;
+            if (!seen_idat) idat_start = pos - 12 - length;
             seen_idat = true;
-            // One IDAT is already contiguous in the file. A second chunk is
-            // what forces the copy.
-            idat_parts += 1;
-            if (idat_parts == 1) {
-                only_idat = data;
-            } else if (idat_parts == 2) {
-                try idat.appendSlice(only_idat);
-                try idat.appendSlice(data);
-            } else {
-                try idat.appendSlice(data);
-            }
+            idat_end = pos;
+            idat_len += length;
         } else if (std.mem.eql(u8, chunk_type, "IEND")) {
             if (length != 0) return error.BadChunk;
             seen_iend = true;
@@ -427,13 +445,9 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     if (!seen_iend) return error.MissingChunk;
     if (color_type == .palette and !have_palette) return error.MissingChunk;
     if (color_type == .palette and palette_len > (@as(usize, 1) << @intCast(depth))) return error.BadPalette;
-    if (idat_parts == 0) return error.MissingChunk;
-    const compressed: []const u8 = if (idat_parts == 1) only_idat else idat.items;
-    if (compressed.len == 0) return error.MissingChunk;
+    if (idat_len == 0) return error.MissingChunk;
 
-    const expected = expectedRawSize(width, height, color_type, depth, interlaced);
-    // The RGBA buffer is filled before a single inflated byte is read, so its
-    // size has to be one a deflate stream of this IDAT can actually produce.
+    // Reject an RGBA allocation larger than this IDAT could possibly fill.
     // Deflate expands by at most 1032:1. The densest row this reader turns
     // into RGBA is 1-bit grey, eight texels to a byte once the filter byte is
     // amortized, which is about 8256 texels per IDAT byte. 16384 is twice
@@ -442,17 +456,36 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     // committing the buffer. An IDAT of 2^50 bytes or more makes that product
     // not fit in usize; the byte cap below still applies.
     const pixel_count = std.math.mul(usize, width, height) catch return error.BadHeader;
-    const max_pixels = std.math.mul(usize, compressed.len, 16384) catch std.math.maxInt(usize);
+    const max_pixels = std.math.mul(usize, idat_len, 16384) catch std.math.maxInt(usize);
     if (pixel_count > max_pixels) return error.InvalidData;
     if (pixel_count > max_pixel_count) return error.OutOfMemory;
+
+    // The pixel check allows for one-bit images. Check the actual scanline
+    // layout before allocating, including the filter bytes and Adam7 passes.
+    const expected = expectedRawSize(width, height, color_type, depth, interlaced);
+    if (expected > idat_len *| max_deflate_expansion) return error.InvalidData;
+
+    const compressed = try joinIdat(temp, bytes[idat_start..idat_end], idat_len);
+
+    // The inflater checks CMF but ignores the flag byte. A zlib header must
+    // be divisible by 31, and PNG does not allow a preset dictionary.
+    if (compressed.len < 2 or std.mem.readInt(u16, compressed[0..2], .big) % 31 != 0 or
+        compressed[1] & 0x20 != 0) return error.InvalidData;
 
     var input: std.Io.Reader = .fixed(compressed);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var decompress = std.compress.flate.Decompress.init(&input, .zlib, &window);
+    var checksum: std.hash.Adler32 = .{};
 
-    const pixels = try allocator.alloc(Rgba8, pixel_count);
-    errdefer allocator.free(pixels);
-    @memset(pixels, .{ 0, 0, 0, 255 });
+    // Allocator.alloc and free can poison the full buffer in safety builds.
+    // Leave untouched pages alone if inflation fails partway. Each pass
+    // initializes its texels, and together the passes cover the whole image
+    // before pixels are returned.
+    const alignment: std.mem.Alignment = .of(Rgba8);
+    const pixel_bytes_len = pixel_count * @sizeOf(Rgba8);
+    const bytes_ptr = allocator.rawAlloc(pixel_bytes_len, alignment, @returnAddress()) orelse return error.OutOfMemory;
+    errdefer allocator.rawFree(bytes_ptr[0..pixel_bytes_len], alignment, @returnAddress());
+    const pixels = std.mem.bytesAsSlice(Rgba8, bytes_ptr[0..pixel_bytes_len]);
 
     // One scanline, not the inflated image. The row is discarded with
     // `scratch` before this returns, so a caller that keeps the pixels does
@@ -466,10 +499,10 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
             const pw = passSize(width, pass.x0, pass.dx);
             const ph = passSize(height, pass.y0, pass.dy);
             if (pw == 0 or ph == 0) continue;
-            try decodePass(&decompress.reader, &remaining, row_storage, prev, pw, ph, color_type, depth, pass, palette[0..palette_len], palette_len, trns, pixels, width);
+            try decodePass(&decompress.reader, &checksum, &remaining, row_storage, prev, pw, ph, color_type, depth, pass, palette[0..palette_len], palette_len, trns, pixels, width);
         }
     } else {
-        try decodePass(&decompress.reader, &remaining, row_storage, prev, width, height, color_type, depth, .{ .x0 = 0, .y0 = 0, .dx = 1, .dy = 1 }, palette[0..palette_len], palette_len, trns, pixels, width);
+        try decodePass(&decompress.reader, &checksum, &remaining, row_storage, prev, width, height, color_type, depth, .{ .x0 = 0, .y0 = 0, .dx = 1, .dy = 1 }, palette[0..palette_len], palette_len, trns, pixels, width);
     }
     if (remaining != 0) return error.InvalidData;
     // The compressed datastream is the IDAT contents and nothing more, so the
@@ -484,6 +517,8 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
         else => return error.InvalidData,
     }
     if (input.bufferedLen() != 0) return error.InvalidData;
+    // The inflater reads the footer but leaves checksum validation to us.
+    if (checksum.adler != decompress.container_metadata.zlib.adler) return error.InvalidData;
 
     const has_alpha = color_type == .grey_alpha or color_type == .rgba or trns.len != 0;
     return .{ .width = width, .height = height, .pixels = pixels, .has_alpha = has_alpha };
@@ -536,6 +571,28 @@ test "a file that is not a PNG is rejected" {
     try std.testing.expectError(error.BadHeader, decode(std.testing.allocator, "\x89PNG\r\n\x1a\nshort"));
 }
 
+test "a zlib stream split across IDAT chunks decodes with empty chunks" {
+    const allocator = std.testing.allocator;
+    const base = @embedFile("png/fixtures/rgba8_5x4.png");
+    const idat_start = std.mem.indexOf(u8, base, "IDAT").? - 4;
+    const length = readBe32(base[idat_start..]);
+    const data = base[idat_start + 8 ..][0..length];
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+
+    try out.writer.writeAll(base[0..idat_start]);
+    try writeChunk(&out.writer, "IDAT", "");
+    try writeChunk(&out.writer, "IDAT", data[0..1]);
+    try writeChunk(&out.writer, "IDAT", "");
+    try writeChunk(&out.writer, "IDAT", data[1..]);
+    try writeChunk(&out.writer, "IDAT", "");
+    try out.writer.writeAll(base[idat_start + 12 + length ..]);
+
+    const decoded = try decode(allocator, out.written());
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, @embedFile("png/fixtures/rgba8_5x4.rgba"), std.mem.sliceAsBytes(decoded.pixels));
+}
+
 test "compressed data past the end of the zlib stream is rejected" {
     // The IDAT contents are the zlib datastream and nothing more. A second
     // stream, or four bytes after the footer, must not decode: the inflater
@@ -563,6 +620,42 @@ test "compressed data past the end of the zlib stream is rejected" {
     try std.testing.expectEqual(@as(usize, 5), ok.width);
     try std.testing.expectEqual(@as(usize, 4), ok.height);
     try std.testing.expectEqualSlices(u8, @embedFile("png/fixtures/rgba8_5x4.rgba"), std.mem.sliceAsBytes(ok.pixels));
+}
+
+test "a bad zlib checksum is rejected even with a valid IDAT CRC" {
+    const allocator = std.testing.allocator;
+    const base = @embedFile("png/fixtures/rgba8_5x4.png");
+    var corrupt = base[0..base.len].*;
+    const idat = std.mem.indexOf(u8, base, "IDAT").?;
+    const payload_end = idat + 4 + readBe32(base[idat - 4 ..]);
+    corrupt[payload_end - 1] ^= 1;
+    repairCrcs(&corrupt);
+
+    const decoded = decode(allocator, &corrupt);
+    defer if (decoded) |valid| valid.deinit(allocator) else |_| {};
+    try std.testing.expectError(error.InvalidData, decoded);
+}
+
+test "invalid zlib header flags with a bad header check are rejected" {
+    try expectZlibFlagsRejected(0xdb);
+}
+
+test "invalid zlib header flags with a preset dictionary are rejected" {
+    // With CMF 0x78, this passes FCHECK and sets FDICT.
+    try expectZlibFlagsRejected(0xf9);
+}
+
+fn expectZlibFlagsRejected(flags: u8) !void {
+    const allocator = std.testing.allocator;
+    const base = @embedFile("png/fixtures/rgba8_5x4.png");
+    const idat = std.mem.indexOf(u8, base, "IDAT").?;
+    var corrupt = base[0..base.len].*;
+    corrupt[idat + 5] = flags;
+    repairCrcs(&corrupt);
+
+    const decoded = decode(allocator, &corrupt);
+    defer if (decoded) |valid| valid.deinit(allocator) else |_| {};
+    try std.testing.expectError(error.InvalidData, decoded);
 }
 
 /// A one-texel grey IHDR. Callers overwrite the compression byte or leave it.
@@ -618,9 +711,8 @@ test "an unknown compression, a missing image and a bad filter are refused" {
         try std.testing.expectError(error.InvalidFilter, decode(allocator, out.written()));
     }
 
-    // 2^20 by 2^20 grey would be a 4 TiB RGBA buffer, allocated and filled
-    // before inflate. One IDAT byte cannot expand to that many texels, so
-    // the refusal is InvalidData and the buffer is never allocated.
+    // One IDAT byte cannot expand to 2^20 by 2^20 grey texels, so the 4 TiB
+    // RGBA buffer is never allocated.
     {
         var ihdr = oneTexelGreyHeader();
         std.mem.writeInt(u32, ihdr[0..4], 1 << 20, .big);
@@ -635,30 +727,85 @@ test "an unknown compression, a missing image and a bad filter are refused" {
     }
 }
 
+test "a PNG whose scanlines exceed deflate expansion is refused before allocation" {
+    var ihdr = oneTexelGreyHeader();
+    std.mem.writeInt(u32, ihdr[0..4], 256, .big);
+    std.mem.writeInt(u32, ihdr[4..8], 128, .big);
+    ihdr[8] = 16;
+    ihdr[9] = @backingInt(ColorType.rgba);
+
+    var png_bytes: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&png_bytes);
+    try out.writeAll("\x89PNG\r\n\x1a\n");
+    try writeChunk(&out, "IHDR", &ihdr);
+    // Two bytes pass the pixel-count check but cannot supply these scanlines.
+    try writeChunk(&out, "IDAT", "\x78\x01");
+    try writeChunk(&out, "IEND", "");
+
+    try std.testing.expectError(error.InvalidData, decode(std.testing.failing_allocator, out.buffered()));
+}
+
+test "a short PNG stream leaves undecoded texels untouched" {
+    var png_bytes: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&png_bytes);
+    try out.writeAll("\x89PNG\r\n\x1a\n");
+    try writeChunk(&out, "IHDR", &oneTexelGreyHeader());
+    try writeChunk(&out, "IDAT", "\x78");
+    try writeChunk(&out, "IEND", "");
+
+    var pixel_bytes: [@sizeOf(Rgba8)]u8 = @splat(0x42);
+    var fixed = std.heap.FixedBufferAllocator.init(&pixel_bytes);
+    try std.testing.expectError(error.InvalidData, decode(fixed.allocator(), out.buffered()));
+    try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
+    try std.testing.expectEqualSlices(u8, &@as([@sizeOf(Rgba8)]u8, @splat(0x42)), &pixel_bytes);
+}
+
+test "IDAT too short for a 16-bit RGBA scanline is refused before allocation" {
+    var ihdr = oneTexelGreyHeader();
+    std.mem.writeInt(u32, ihdr[0..4], 8192, .big);
+    ihdr[8] = 16;
+    ihdr[9] = @backingInt(ColorType.rgba);
+
+    var png_bytes: [80]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&png_bytes);
+    try out.writeAll("\x89PNG\r\n\x1a\n");
+    try writeChunk(&out, "IHDR", &ihdr);
+    try writeChunk(&out, "IDAT", "\x78\x01");
+    try writeChunk(&out, "IEND", "");
+    try std.testing.expectError(error.InvalidData, decode(std.testing.failing_allocator, out.buffered()));
+}
+
 test "a picture past 4 GiB of RGBA is refused before allocation" {
     const allocator = std.testing.allocator;
-    // 65536x16385 is 2^30 + 65536 texels, inside the per-axis bound and just
-    // past the byte cap. The IDAT is exactly long enough for the expansion
-    // check, so the refusal is OutOfMemory and the buffer is not allocated.
+    // Keep both headers inside the per-axis and IDAT expansion bounds.
     const width: u32 = 1 << 16;
-    const height: u32 = (1 << 14) + 1;
-    const pixel_count: usize = @as(usize, width) * height;
-    const idat_len = pixel_count / 16384;
+    const at_limit: u32 = 1 << 14;
+    const over_limit = at_limit + 1;
+    const raw_size = @as(usize, over_limit) * (1 + @as(usize, width));
+    const idat_len = (raw_size + max_deflate_expansion - 1) / max_deflate_expansion;
     const idat = try allocator.alloc(u8, idat_len);
     defer allocator.free(idat);
     @memset(idat, 0);
+    idat[0..2].* = .{ 0x78, 0x01 }; // Valid zlib header, checked before allocation.
 
-    var ihdr = oneTexelGreyHeader();
-    std.mem.writeInt(u32, ihdr[0..4], width, .big);
-    std.mem.writeInt(u32, ihdr[4..8], height, .big);
     const signature = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
-    var out = std.Io.Writer.Allocating.init(allocator);
-    defer out.deinit();
-    try out.writer.writeAll(&signature);
-    try writeChunk(&out.writer, "IHDR", &ihdr);
-    try writeChunk(&out.writer, "IDAT", idat);
-    try writeChunk(&out.writer, "IEND", "");
-    try std.testing.expectError(error.OutOfMemory, decode(allocator, out.written()));
+    for ([_]u32{ at_limit, over_limit }) |height| {
+        var ihdr = oneTexelGreyHeader();
+        std.mem.writeInt(u32, ihdr[0..4], width, .big);
+        std.mem.writeInt(u32, ihdr[4..8], height, .big);
+        var out = std.Io.Writer.Allocating.init(allocator);
+        defer out.deinit();
+        try out.writer.writeAll(&signature);
+        try writeChunk(&out.writer, "IHDR", &ihdr);
+        try writeChunk(&out.writer, "IDAT", idat);
+        try writeChunk(&out.writer, "IEND", "");
+
+        // At 4 GiB the allocator causes OutOfMemory. Above 4 GiB the cap must
+        // return the same error without asking the allocator for pixels.
+        var pixels = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, decode(pixels.allocator(), out.written()));
+        try std.testing.expectEqual(height == at_limit, pixels.has_induced_failure);
+    }
 }
 
 test "malformed PNGs are rejected with the specific error" {
@@ -771,7 +918,7 @@ pub fn encode(
     ihdr[12] = 0; // no interlace
     try writeChunk(writer, "IHDR", &ihdr);
 
-    try writeData(writer, "IDAT", compressed.written(), max_chunk_len);
+    try writeIdatChunks(writer, compressed.written(), max_chunk_len);
     try writeChunk(writer, "IEND", "");
 }
 
@@ -780,16 +927,12 @@ pub fn encode(
 /// IDAT chunks are one stream per the format.
 const max_chunk_len: usize = 1 << 20;
 
-fn writeData(writer: *std.Io.Writer, tag: *const [4]u8, data: []const u8, limit: usize) !void {
+fn writeIdatChunks(writer: *std.Io.Writer, data: []const u8, limit: usize) !void {
     std.debug.assert(limit > 0);
-    if (data.len == 0) {
-        try writeChunk(writer, tag, "");
-        return;
-    }
     var offset: usize = 0;
     while (offset < data.len) {
         const n = @min(limit, data.len - offset);
-        try writeChunk(writer, tag, data[offset..][0..n]);
+        try writeChunk(writer, "IDAT", data[offset..][0..n]);
         offset += n;
     }
 }
@@ -838,7 +981,7 @@ test "chunked writes respect the limit and keep their CRCs" {
     const data = "0123456789";
     var out = std.Io.Writer.Allocating.init(allocator);
     defer out.deinit();
-    try writeData(&out.writer, "IDAT", data, 4);
+    try writeIdatChunks(&out.writer, data, 4);
 
     const bytes = out.written();
     var offset: usize = 0;
@@ -909,6 +1052,7 @@ test "compressing into a fixed buffer reports an allocator failure as OutOfMemor
             break;
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), out.buffered().len);
             saw_oom = true;
         }
     }
@@ -917,8 +1061,8 @@ test "compressing into a fixed buffer reports an allocator failure as OutOfMemor
 
 test "an allocation failure while decoding is returned, not leaked" {
     const Harness = struct {
-        // The interlaced fixture allocates per pass, so more than one index is
-        // exercised.
+        // The failing allocator supplies the returned RGBA buffer. Scanline
+        // storage is shared across Adam7 passes and uses the scratch arena.
         fn run(allocator: std.mem.Allocator) !void {
             const decoded = try decode(allocator, @embedFile("png/fixtures/rgba16_interlaced_5x3.png"));
             defer allocator.free(decoded.pixels);

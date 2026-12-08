@@ -54,56 +54,49 @@ esac
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-# Empty when no compiler can build one. wall-s then stays on time's "real",
-# which is the wall clock.
-clock_bin=
-if clock_bin=$(build_monotonic_ns "$out"); then
-    :
-else
-    clock_bin=
+if ! clock_bin=$(build_monotonic_ns "$out"); then
+    echo "bench-presets: need cc or zig cc and a working monotonic clock; not recording times" >&2
+    exit 1
 fi
 
 : >"$out/rows"
 want=0
+# Split preset names on whitespace without expanding them against the cwd.
+set -f
 for preset in ${PRESETS:-ultrafast veryfast fast basic slow veryslow slowest}; do
     want=$((want + 1))
-    # -p is the POSIX format. GNU time's -f is absent from BSD time, so a
-    # macOS run would reject the flag before timing anything. "real" from
-    # that report follows the wall clock, so an NTP step or `date -s` during
-    # the run is published as wall-s. user and sys come from rusage and do
-    # not step. The bracket below is monotonic.
-    if [ -n "$clock_bin" ]; then
-        start_ns=$("$clock_bin") || start_ns=
-        case "$start_ns" in
-            ''|*[!0-9]*)
-                echo "bench-presets: $preset clock read failed; this time decides nothing" >&2
-                exit 1
-                ;;
-        esac
-    fi
+    # Each timed run must leave its own container, even if the encoder exits 0.
+    rm -f "$out/out.ktx2"
+    # The monotonic clock measures elapsed time. POSIX time -p supplies
+    # the user and system CPU times on both GNU and BSD.
+    start_ns=$("$clock_bin") || start_ns=
+    case "$start_ns" in
+        ''|*[!0-9]*)
+            echo "bench-presets: $preset clock read failed; this time decides nothing" >&2
+            exit 1
+            ;;
+    esac
     /usr/bin/time -p -o "$out/time" \
         "$binary" --preset "$preset" --threads "$threads" --srgb "$@" \
         "$picture" -o "$out/out.ktx2" >"$out/line"
     # Stop before the report run. That second encode is untimed on purpose.
-    if [ -n "$clock_bin" ]; then
-        end_ns=$("$clock_bin") || end_ns=
-        case "$end_ns" in
-            ''|*[!0-9]*)
-                echo "bench-presets: $preset clock read failed; this time decides nothing" >&2
-                exit 1
-                ;;
-        esac
-        elapsed_ns=$((end_ns - start_ns))
-        # A monotonic clock does not step backwards. A negative span is a
-        # broken reader, and it must not be published as wall-s.
-        if [ "$elapsed_ns" -lt 0 ]; then
-            echo "bench-presets: clock went backwards; not recording a time" >&2
-            exit 1
-        fi
-        wall=$(awk -v ns="$elapsed_ns" 'BEGIN { printf "%.2f", ns / 1000000000 }')
-    else
-        wall=$(awk '$1 == "real" { print $2 }' "$out/time")
+    end_ns=$("$clock_bin") || end_ns=
+    if [ ! -s "$out/out.ktx2" ]; then
+        echo "bench-presets: $preset produced no container for $picture; this time decides nothing" >&2
+        exit 1
     fi
+    case "$end_ns" in
+        ''|*[!0-9]*)
+            echo "bench-presets: $preset clock read failed; this time decides nothing" >&2
+            exit 1
+            ;;
+    esac
+    elapsed_ns=$((end_ns - start_ns))
+    if [ "$elapsed_ns" -lt 0 ]; then
+        echo "bench-presets: clock went backwards; not recording a time" >&2
+        exit 1
+    fi
+    wall=$(awk -v ns="$elapsed_ns" 'BEGIN { printf "%.2f", ns / 1000000000 }')
     ms=$(sed -n 's/.* \([0-9]*\) ms$/\1/p' "$out/line")
     case "$ms" in
         ''|*[!0-9]*)
@@ -120,6 +113,8 @@ for preset in ${PRESETS:-ultrafast veryfast fast basic slow veryslow slowest}; d
     fi
     psnr=-
     if [ -z "${NO_PSNR:-}" ]; then
+        # A preset that omits its report must not inherit the previous PSNR.
+        rm -f "$out/report"
         "$binary" --preset "$preset" --threads "$threads" --srgb --report "$out/report" "$@" \
             "$picture" -o "$out/out.ktx2" >/dev/null
         psnr=$(awk '$1 == "rgb" { print $4 }' "$out/report")

@@ -16,8 +16,9 @@ On macOS and Windows, `build.zig` strips debug information from the Debug
 library test binary. This avoids Zig 0.17.1's invalid LLVM debug metadata
 while keeping Debug safety checks enabled.
 
-Run only the tests whose names contain a substring. Repeat the flag to match
-any of several:
+Filter test names by substring. Repeat the flag to match any of several.
+The standalone decoder smoke test still runs because it uses a separate
+build of the decoder and tables:
 
 ```bash
 zig build test -Dtest-filter=name
@@ -45,7 +46,7 @@ The test layers, in the order a failure matters:
 | Encoder | BC1 matches the upstream rgbcx encoder at levels 0..19 and at levels 5..19 with both BC1 flags on, for all 512 blocks of the 128x64 fixture; BC3 matches `encode_bc3_hq` at levels 0, 10 and 18 with the tool's radius, and `encode_bc3` at levels 0 and 18; BC4 and BC5 match the HQ encoder on all 512 blocks, including BC4 from green, BC5 from blue and alpha, each BC4 endpoint order alone, and a radius-9 search. The wrappers match their upstream entry points on all 512 blocks too: forced-selector BC1, solid BC1, flag-taking BC3, forced-selector BC4 and basic BC5, from `src/rgbcx/fixtures/mixed_128x64_bc*_{force,solid,flags,basic}.bin` |
 | Scalar BC7 | 54 configurations match `bc7enc_compress_block` block for block: 52 over the 128x64 image, transformed where the mask needs it, and 2 over a generated 16x16 bright image that crosses the p-bit-bias threshold. They cover the weights, partitions, uber levels, mode masks, per-mode uber runs for modes 1/5/7, reduced entropy, forced selectors and alpha, p-bit bias, mode 6 quantisation, each of the four per-mode error weights with `pbit1_weight` and `low_frequency_partition_weight`, an asymmetric `weights` vector, and seven two-setting combinations (reduced entropy at uber 2 and with the filterbank on, forced selectors on mode 5, mode 1 p-bit bias at uber 2, quantised mode 6 with a mode 6 weight, modes 1 and 6 without least squares, forced alpha through mode 7). A mask that enables no mode a block needs falls back to mode 6, which a case pins against the mode-6-only encoding for an opaque and an alpha block |
 | ERT | 21 fixtures cover BC1 (including three-colour with transparent black and the NVIDIA decoding approximation), BC3 (including radius 5 and NVIDIA), BC4, BC5 (including a lookback below its 16-byte floor), scalar BC7 and bc7e BC7 at two lambda/lookback settings, plus one bc7e and one BC1 case that vary the settings the CLI exposes: one match, skip-zero-MSE blocks, a custom smooth scale, a wider smooth threshold and a stricter RMS ratio; all match the upstream `ert.cpp` and its unpacker |
-| PNG | Seventeen fixtures cover every colour type, 1/8/16-bit, all five filters, tRNS (palette, grey and RGB, including 16-bit keys) and Adam7 at 1, 4, 8 and 16 bits; expected bytes were confirmed with ImageMagick. Sixteen malformed inputs, fifteen of them committed files, must fail with their named error, and a deterministic prefix-and-mutation sweep over four fixtures must not panic, over-read or leak. The encoder round-trips through the reader, and the CLI's `--unpack` case checks the written file is a PNG at the source's dimensions |
+| PNG | Twenty-one fixtures cover every colour type, 1/2/4/8/16-bit samples, all five filters, tRNS (palette, grey and RGB, including 16-bit keys) and Adam7 at 1, 4, 8 and 16 bits. Expected bytes were confirmed with ImageMagick. Fifteen committed malformed files must fail with their named errors. Separate tests reject invalid zlib header flags, a preset dictionary, an Adler-32 mismatch and bytes after the zlib stream. A deterministic prefix-and-mutation sweep over four fixtures must not panic, over-read or leak. The encoder round-trips through the reader, and the CLI's `--unpack` case checks the written file is a PNG at the source's dimensions |
 | Containers | A 2,048-round mutation sweep over valid DDS and KTX2 files, plus every prefix, must return a header or an error and never trap; the DDS and KTX2 writers reject an empty level list, a chain whose first level is not the declared size, a malformed mip progression and a DDS level past the 32-bit linear-size field; their parsers reject a header a reader cannot use; KTX2 level offsets follow the format's block alignment; the written files validate with the Khronos `ktx` tool, `tools/compare-containers.sh` extracts every level raw and compares it with the DDS payload, and it pins the declared vkFormat and DXGI value for both metrics; `tools/compare-readers.sh` reads back all six formats from KTX2 files libktx wrote, so the reader is checked against another writer's header, DFD and key/value block |
 | Comparison | `tools/compare.sh` against the SSE2 reference: 56 of 56 cases; `tools/compare-bc45.sh` matches the payload for the four rgbcx formats with no options at all — BC1 with the two flags that reproduce upstream's defaults, and plain BC3, BC4 and BC5 — then BC1 with each of the three non-default decode approximations and BC3 with the NVIDIA one, then BC3, BC4 and BC5 with each BC4 endpoint order alone, the fast encoder and a radius-9 search; and four cases for the options that act on the source image rather than the encoder — `--flip-y` for BC1, BC3 and BC7 and `--alpha-from` for BC3, which need ImageMagick for the generated mask and are skipped without it — twenty-two cases; `tools/compare-scalar.sh` matches five scalar CLI configurations (default, reduced entropy, mode 6 only, uber 2, partitions 0); `tools/compare-rdo.sh` matches the upstream payload for all five formats at lambda 1.0, including BC1 with its flags, all three non-default BC1 approximations, the BC4/BC5 channel options, BC7 with `--perceptual` (which the pass forces back to linear) and the scalar reduced-entropy path; `tools/fuzz-compare.sh` repeats the shipped option surface over seeded random images and odd sizes; `tools/compare-decode.sh` compares the BC1-BC5 decoders with rgbcx over random blocks through every BC1 approximation; `tools/compare-png.sh` compares the PNG reader with ImageMagick on generated colour, palette, grey, interlaced, 8/16-bit, low-bit-depth and odd-size variants |
 | Quality | `tools/psnr.zig --format bc1|bc3|bc4|bc5|bc7` reproduces the upstream PSNR on the same DDS, reads any mip level (`--level N`, with that level's dimensions and source) from a DDS or KTX2 the tool wrote (or a raw payload at level 0), including the sRGB identifiers and BC1_RGBA KTX2, reads a legacy fourCC DDS for BC1-BC5 (upstream's own output), rejects a format or dimension mismatch, and decodes BC1/BC3 through `--bc1-approx` so a file encoded for a vendor decode is measured through it; `--channel r|g|b|a|rg|rgb|rgba` restricts the comparison to the channels a format carries, and a mask naming a channel the format does not store is refused; BC4 and BC5 default to the channels they carry when the option is omitted; an invalid BC7 block is named and exits 2 instead of being skipped; a 512-round mutation sweep over valid DDS and KTX2 chains reads or refuses every level without trapping; the step 4 and step 6 handoffs record the numbers |
@@ -221,7 +222,8 @@ installed, zstd level 19, and prints the byte sizes and saving. PSNR comes
 from `tools/psnr.zig` with the channels the format carries: RGB for BC1, RGBA
 for BC3 and BC7, red for BC4 and red+green for BC5. It needs ImageMagick to
 decode the input, and builds the tool and the `psnr` harness in `ReleaseSafe`
-first. The current numbers are in the step 6 handoff.
+first. It prints the table after all six cases have sizes and PSNR. The
+current numbers are in the step 6 handoff.
 
 ## Regenerating the decoder fixtures
 
@@ -446,10 +448,15 @@ zig-out/bin/bc7enc texture.png -o texture.dds --unpack unpacked.png
 uv run tools/decode-outside.py texture.dds unpacked.png
 ```
 
+The helper requires Python 3.12 or newer. Its uv lockfile records the
+package versions and distribution hashes. Before calling the native decoder,
+the helper checks that the requested mip payload is complete and its decoded
+RGBA byte count fits in a signed 32-bit integer.
+
 It prints the largest difference for each decoder and exits 1 when one exceeds
 the format's allowance: 0 for BC7, and for BC1 to BC5 0 in software and 2 on
 the card, whose interpolation is its own. Without a headless OpenGL context it
-says `gpu=unavailable`.
+says `gpu=unavailable`. Errors after context setup print `gpu=failed` and exit 1.
 
 ## Fuzzing the PNG reader
 
@@ -540,10 +547,11 @@ case that needs the reference binary belongs in `tools/compare.sh`,
 `tools/compare-bc45.sh`, `tools/compare-scalar.sh`, `tools/compare-rdo.sh`,
 `tools/compare-decode.sh` or `tools/fuzz-compare.sh`; none of them is part of
 `zig build test`, because the normal test run must work on a machine without
-`ispc` or `cmake`. CI runs ShellCheck 0.11.0 as `shellcheck -S style tools/*.sh`
-on every push. Ubuntu 24.04's package is 0.9.0 and skips the optional checks
-`.shellcheckrc` enables, so the local run that matches CI is `zig build shellcheck`
-(that step runs `tools/shellcheck.sh`, which refuses any other version).
+`ispc` or `cmake`. CI runs `tools/shellcheck.sh` on pushes to main and on pull
+requests. The script checks `tools/*.sh` at style severity and reports diagnostics
+from sourced files in each caller's shell context. It requires ShellCheck 0.11.0
+because Ubuntu 24.04's 0.9.0 package skips optional checks in `.shellcheckrc`.
+Use `zig build shellcheck` to run the same script locally.
 A space-separated flag list or argument vector carries a `disable=SC2086`
 directive that states why the split is required.
 
@@ -572,7 +580,7 @@ the release targets instead of only cross-compiling for them. Linux x86-64
 runs the suite in the `test` job, which also cross-compiles all five archives
 and runs the Linux ARM64 binary under qemu. Intel macOS is executed by the
 release workflow on its own system. The `test` job also runs
-`shellcheck -S style` on the shell scripts, plus the two package checks —
+`tools/shellcheck.sh` on the shell scripts, plus the two package checks —
 the whitelisted tree building and testing itself, and a second project
 consuming it — because a target rooted outside `.paths` passes every other
 job, and `differential-bc7e` runs the reader-interop check alongside the

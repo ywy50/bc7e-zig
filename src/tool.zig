@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const bc7e = @import("bc7e.zig");
 const bc7enc = @import("bc7enc.zig");
+const texture = @import("compressed_texture.zig");
 const dds = @import("dds.zig");
 const variants = @import("decode.zig");
 const ert = @import("ert.zig");
@@ -18,6 +19,9 @@ const ktx2 = @import("ktx2.zig");
 const png = @import("png.zig");
 const report = @import("report.zig");
 const rgbcx = @import("rgbcx.zig");
+
+const max_png_input_bytes: usize = 1 << 30;
+const max_sweep_listing_bytes: usize = 1 << 24;
 
 pub const help_text =
     \\bc7enc: BC1-BC7 texture block encoder
@@ -118,7 +122,7 @@ pub const help_text =
     \\                     leave zero-MSE blocks alone (default: off)
     \\  --rdo-ultrasmooth on|off
     \\                     pass the ultrasmooth MSE scales (default: on)
-    \\  --rdo-debug        print the number of blocks ERT modified
+    \\  --rdo-debug        print ERT's modification counts
     \\  --rdo-sequential   run the RDO pass on one thread, so the output is the
     \\                     sequential pass's bytes (upstream's -zt); without it
     \\                     the pass splits at 4096 blocks like upstream's
@@ -144,7 +148,7 @@ pub const help_text =
     \\  bc7enc --pixel-format bc3 a.png                      BC3 (or bc1/bc4/bc5)
     \\  bc7enc --pixel-format bc1 -o a.ktx2 a.png            BC1, KTX2 by the name
     \\  bc7enc --rdo-lambda 1.0 a.png                        smaller under zstd
-    \\  bc7enc --rdo-lambda 1.0 --rdo-debug a.png            with the block count
+    \\  bc7enc --rdo-lambda 1.0 --rdo-debug a.png            with modification counts
     \\  bc7enc --rdo-sequential --rdo-lambda 1 a.png         upstream's -zt bytes
     \\  bc7enc --report - a.png                              metrics on stdout
     \\  bc7enc --bc7-encoder scalar a.png                    scalar, not bc7e
@@ -163,8 +167,8 @@ pub const Bc1Options = struct {
     level: u8 = 18,
     allow_3color: bool = false,
     transparent_black: bool = false,
-    /// The BC1 decode the encoder's tables and the RDO scoring use, matching
-    /// upstream's `-n`/`-m`/`-r` options.
+    /// The BC1 decode variant for RDO scoring and output measurements.
+    /// The CLI also passes it to `rgbcx.init` to select the encoding tables.
     approx: rgbcx.Bc1Approx = .ideal,
 };
 
@@ -220,7 +224,7 @@ const Options = struct {
     mips: bool = false,
     threads: usize = 0,
     format: ?OutputFormat = null,
-    pixel_format: dds.Format = .bc7,
+    pixel_format: texture.Format = .bc7,
     bc1: Bc1Options = .{},
     bc45: Bc45Options = .{},
     bc7_encoder: Bc7Encoder = .bc7e,
@@ -322,17 +326,14 @@ fn exitFor(err: anyerror, kind: Exit) Exit {
 /// Print the version on stdout: the version and a newline, nothing else, so a
 /// caller can read it without parsing.
 pub fn printVersion(io: std.Io) !void {
-    var buffer: [512]u8 = undefined;
-    var file: std.Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
-    try file.interface.writeAll(@import("build_options").version ++ "\n");
-    try file.interface.flush();
+    try writeText(io, .stdout(), @import("build_options").version ++ "\n");
 }
 
-fn usage(io: std.Io, text: []const u8) !void {
+fn writeText(io: std.Io, file: std.Io.File, text: []const u8) !void {
     var buffer: [512]u8 = undefined;
-    var file: std.Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
-    try file.interface.writeAll(text);
-    try file.interface.flush();
+    var writer: std.Io.File.Writer = .initStreaming(file, io, &buffer);
+    try writer.interface.writeAll(text);
+    try writer.interface.flush();
 }
 
 /// True when stdout is a report or a CSV row. Status lines then go to stderr,
@@ -348,17 +349,10 @@ fn stdoutCarriesData(options: *const Options) bool {
 /// not turn a finished encode into exit 1 once that document is on stdout.
 fn statusLine(io: std.Io, text: []const u8, data_on_stdout: bool) !void {
     if (data_on_stdout) {
-        writeStderr(io, text) catch {};
+        writeText(io, .stderr(), text) catch {};
         return;
     }
-    try usage(io, text);
-}
-
-fn writeStderr(io: std.Io, text: []const u8) !void {
-    var buffer: [512]u8 = undefined;
-    var file: std.Io.File.Writer = .initStreaming(.stderr(), io, &buffer);
-    try file.interface.writeAll(text);
-    try file.interface.flush();
+    try writeText(io, .stdout(), text);
 }
 
 fn percent(part: u64, whole: u64) f64 {
@@ -374,6 +368,13 @@ fn rdoSettings(options: *const Options) ert.Settings {
     var settings = options.rdo;
     settings.threads = options.threads;
     return settings;
+}
+
+fn rdoPassesPerBlock(format: dds.Format) u64 {
+    return switch (format) {
+        .bc3, .bc5 => 2,
+        else => 1,
+    };
 }
 
 /// The lambda sweep's fixed list, upstream's `s_lambdas` in `graph_mode`.
@@ -427,6 +428,15 @@ fn listingText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return std.unicode.wtf16LeToWtf8Alloc(arena, units);
 }
 
+fn checkWindowsSweepPath(path: []const u8) std.Io.Dir.PathNameError!void {
+    // A listing can exceed the fixed UTF-16 buffer that Windows directory
+    // I/O uses. Each WTF-8 byte contributes at most one UTF-16 code unit.
+    const max_units = std.os.windows.PATH_MAX_WIDE;
+    if (path.len <= max_units) return;
+    const units = std.unicode.calcWtf16LeLen(path) catch return error.BadPathName;
+    if (units > max_units) return error.NameTooLong;
+}
+
 /// The lambda sweep: encode each image once, run ERT at each of
 /// `sweep_lambdas`, and write upstream's `graph5.csv` shape — one row per
 /// lambda with the mean rate and PSNR, then each picture's own figures.
@@ -434,9 +444,9 @@ fn listingText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 /// The numbers are this tool's: the rate is the zlib size of the payload and
 /// the distortion is the pooled figure `--report` quotes — the colour channels
 /// when the format carries them, and only the channels it carries otherwise,
-/// so a BC4 row measures red. A sweep is therefore comparable with this tool's
-/// reports and with another sweep, not byte-for-byte with the original's miniz
-/// figure.
+/// using the source channels selected for those slots. A sweep is comparable
+/// with this tool's reports and with another sweep, not byte-for-byte with the
+/// original's miniz figure.
 fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Options) !void {
     // The listing is read through a handle so its identity is known: the sweep's
     // own output must not replace it, nor any picture it names.
@@ -448,9 +458,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
     const list_identity = openFileIdentity(init.io, list_file) catch |err| {
         failRead(init.io, options.sweep.?, err);
     };
-    var list_buffer: [4096]u8 = undefined;
-    var list_reader = list_file.reader(init.io, &list_buffer);
-    const list_bytes = list_reader.interface.allocRemaining(arena, .limited(1 << 24)) catch |err| {
+    const list_bytes = readBoundedInput(init.io, arena, list_file, max_sweep_listing_bytes) catch |err| {
         failRead(init.io, options.sweep.?, err);
     };
     const paths = try listingPaths(arena, list_bytes);
@@ -458,7 +466,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
         // Naming the file matters: an empty listing is usually a wrong path or
         // a file with only blank lines, and the bare error name would not say
         // which one the sweep read.
-        printStderr(init.io, "bc7enc: --sweep {s}: no pictures in the listing\n", .{options.sweep.?});
+        printStderr(init.io, "bc7enc: --sweep {f}: no pictures in the listing\n", .{displayPath(options.sweep.?)});
         exit(.cannot_decode);
     }
 
@@ -486,6 +494,9 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
         _ = image_scratch.reset(.retain_capacity);
         const image_alloc = image_scratch.allocator();
 
+        if (builtin.os.tag == .windows) {
+            checkWindowsSweepPath(path) catch |err| failRead(init.io, path, err);
+        }
         refuseReservedDevice(init.io, path, true);
         const file = workDir(init.io).openFile(init.io, path, .{}) catch |err| {
             failRead(init.io, path, err);
@@ -516,11 +527,12 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                 mask_image = image.Image.init(mask.width, mask.height, mask.pixels);
             }
             _ = image.applyAlphaFrom(source, mask_image.?) catch |err| {
-                printStderr(init.io, "bc7enc: --alpha-from {s}: {s}\n", .{ mask_path, @errorName(err) });
+                printStderr(init.io, "bc7enc: --alpha-from {f}: {s}\n", .{ displayPath(mask_path), @errorName(err) });
                 exit(.failed);
             };
         }
         if (options.flip_y) try image.flipVertically(source.pixels, source.width, source.height);
+        const reference = try measurementSource(image_alloc, source.pixels, options.pixel_format, options.bc45);
 
         // Every sweep lambda is positive, so BC7 uses the linear metric for
         // every row, matching one run at that lambda, and BC1–BC5 ignore it.
@@ -558,7 +570,7 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                 settings.lambda = lambda;
                 settings.threads = options.threads;
                 if (block_texels == null) block_texels = try buildBlockTexels(image_alloc, source);
-                _ = ert.applyLevel(
+                const modified = ert.applyLevel(
                     lambda_alloc,
                     blocks,
                     block_texels.?,
@@ -568,12 +580,25 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                     settings,
                     .{ .allow_3color = options.bc1.allow_3color, .transparent_black = options.bc1.transparent_black, .approx = ertApprox(options.bc1.approx) },
                 ) catch |err| {
-                    printStderr(init.io, "bc7enc: --sweep {s}: {s}\n", .{ path, @errorName(err) });
+                    printStderr(init.io, "bc7enc: --sweep {f}: {s}\n", .{ displayPath(path), @errorName(err) });
                     exit(.failed);
                 };
+                if (settings.debug_output) {
+                    const passes_per_block = rdoPassesPerBlock(options.pixel_format);
+                    const passes = @as(u64, blocks.len / dds.blockBytes(options.pixel_format)) * passes_per_block;
+                    const line = try std.fmt.allocPrint(lambda_alloc, "rdo: sweep {f}, lambda {d:.6}: modified {d}/{d} {s} ({d:.2}%)\n", .{
+                        displayPath(path),
+                        lambda,
+                        modified,
+                        passes,
+                        if (passes_per_block == 2) "block components" else "blocks",
+                        percent(modified, passes),
+                    });
+                    try writeText(init.io, .stderr(), line);
+                }
             }
             const pixels = try decodeTopLevel(lambda_alloc, source, options.pixel_format, blocks, options.bc1);
-            const m = report.metrics(source.pixels, pixels);
+            const m = report.metrics(reference, pixels);
             const deflate_bytes = try report.deflateSize(lambda_alloc, blocks);
             const texels_count = paddedTexels(source);
             rates[file_index * lambdas + lambda_index] = if (texels_count == 0)
@@ -589,8 +614,8 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
     if (options.report) |path| {
         if (std.mem.eql(u8, path, "-")) {
             var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buffer);
-            try writeSweepCsv(&stdout_writer.interface, paths, rates, psnrs);
-            try stdout_writer.interface.flush();
+            writeSweepCsv(&stdout_writer.interface, paths, rates, psnrs) catch |err| failWrite(init.io, "stdout", err);
+            stdout_writer.interface.flush() catch |err| failWrite(init.io, "stdout", err);
         } else {
             // Created without truncating, checked against every file the sweep
             // read, and only then emptied: a sweep output that names the listing
@@ -604,31 +629,21 @@ fn runSweep(init: std.process.Init, arena: std.mem.Allocator, options: *const Op
                 failWrite(init.io, path, err);
             };
             refuseRoleCollision(arena, init.io, "Sweep", path, identity, roles.items);
-            if (isRegularFile(init.io, file) catch |err| failWrite(init.io, path, err)) {
-                file.setLength(init.io, 0) catch |err| {
-                    failWrite(init.io, path, err);
-                };
-            }
-            var file_writer = file.writer(init.io, &buffer);
-            writeSweepCsv(&file_writer.interface, paths, rates, psnrs) catch |err| {
-                undoShortWrite(init.io, file, path, 0);
+            const regular = isRegularFile(init.io, file) catch |err| failWrite(init.io, path, err);
+            rewriteOutput(init.io, file, path, regular, writeSweepCsv, .{ paths, rates, psnrs }) catch |err| {
                 failWrite(init.io, path, err);
             };
-            file_writer.interface.flush() catch |err| {
-                undoShortWrite(init.io, file, path, 0);
-                failWrite(init.io, path, err);
-            };
-            const line = try std.fmt.allocPrint(arena, "wrote {s}: {d} picture(s), {d} lambda(s)\n", .{
-                path,
+            const line = try std.fmt.allocPrint(arena, "wrote {f}: {d} picture(s), {d} lambda(s)\n", .{
+                displayPath(path),
                 files,
                 sweep_lambdas.len,
             });
-            try usage(init.io, line);
+            try writeText(init.io, .stdout(), line);
         }
     } else {
         var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buffer);
-        try writeSweepCsv(&stdout_writer.interface, paths, rates, psnrs);
-        try stdout_writer.interface.flush();
+        writeSweepCsv(&stdout_writer.interface, paths, rates, psnrs) catch |err| failWrite(init.io, "stdout", err);
+        stdout_writer.interface.flush() catch |err| failWrite(init.io, "stdout", err);
     }
 }
 
@@ -665,31 +680,31 @@ fn writeSweepCsv(writer: *std.Io.Writer, paths: []const []const u8, rates: []con
     }
 }
 
-/// One CSV field, `prefix ++ name ++ suffix`. A name with a comma, quote, or
-/// line break is quoted and its quotes doubled, so the field stays one column.
-/// The quote is the first byte of the field: a space before it would be data,
-/// and the comma inside would split the column anyway.
+/// One CSV field, `prefix ++ name ++ suffix`. Quote separators and escape
+/// formula-like names so spreadsheets read both headers as literal text.
 fn writeCsvField(writer: *std.Io.Writer, name: []const u8, prefix: []const u8, suffix: []const u8) !void {
-    if (std.mem.indexOfAny(u8, name, ",\"\r\n") == null) {
-        try writer.writeAll(prefix);
-        try writer.writeAll(name);
-        try writer.writeAll(suffix);
-        return;
+    const quote = std.mem.indexOfAny(u8, name, ",\"\r\n") != null;
+    if (quote) try writer.writeByte('"');
+    const trimmed = std.mem.trimStart(u8, name, " ");
+    for ([_][]const u8{ "=", "+", "-", "@", "＝", "＋", "－", "＠" }) |marker| {
+        if (std.mem.startsWith(u8, trimmed, marker)) {
+            try writer.writeByte('\\');
+            break;
+        }
     }
-    try writer.writeByte('"');
     try writer.writeAll(prefix);
     var rest = name;
     while (std.mem.indexOfScalar(u8, rest, '"')) |at| {
-        try writer.writeAll(rest[0..at]);
+        try writeDisplayPath(rest[0..at], writer);
         try writer.writeAll("\"\"");
         rest = rest[at + 1 ..];
     }
-    try writer.writeAll(rest);
+    try writeDisplayPath(rest, writer);
     try writer.writeAll(suffix);
-    try writer.writeByte('"');
+    if (quote) try writer.writeByte('"');
 }
 
-fn ertFormat(format: dds.Format) ert.Format {
+fn ertFormat(format: texture.Format) ert.Format {
     return switch (format) {
         .bc1, .bc1_rgba => .bc1,
         .bc3 => .bc3,
@@ -719,6 +734,21 @@ fn presetFromName(name: []const u8) ?u8 {
     return null;
 }
 
+fn displayPath(path: []const u8) std.fmt.Alt([]const u8, writeDisplayPath) {
+    return .{ .data = path };
+}
+
+fn writeDisplayPath(path: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    for (path, 0..) |byte, index| {
+        if (!std.ascii.isControl(byte)) continue;
+        try writer.writeAll(path[start..index]);
+        try writer.print("{f}", .{std.ascii.hexEscape(path[index..][0..1], .lower)});
+        start = index + 1;
+    }
+    try writer.writeAll(path[start..]);
+}
+
 fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     var buffer: [512]u8 = undefined;
     var file: std.Io.File.Writer = .initStreaming(.stderr(), io, &buffer);
@@ -729,7 +759,7 @@ fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
 /// Exit 2. The usage text is part of that code: a caller branches on the code,
 /// and a closed stdout must not turn a bad argument into exit 1.
 fn failUsage(io: std.Io, comptime fmt: []const u8, args: anytype) noreturn {
-    usage(io, help_text) catch {};
+    writeText(io, .stdout(), help_text) catch {};
     printStderr(io, fmt, args);
     exit(.usage);
 }
@@ -738,11 +768,27 @@ fn failUsage(io: std.Io, comptime fmt: []const u8, args: anytype) noreturn {
 /// (`Exit.cannot_write`). A bare error name leaves the user guessing which
 /// file the tool could not write.
 fn failWrite(io: std.Io, path: []const u8, err: anyerror) noreturn {
-    printStderr(io, "bc7enc: cannot write {s}: {s}\n", .{ path, @errorName(err) });
+    printStderr(io, "bc7enc: cannot write {f}: {s}\n", .{ displayPath(path), @errorName(err) });
     exit(exitFor(err, .cannot_write));
 }
 
+fn bufferedWriteError(writer: *const std.Io.File.Writer) anyerror {
+    if (writer.err) |err| return err;
+    if (writer.seek_err) |err| return err;
+    return error.WriteFailed;
+}
+
+fn ambiguousWindowsOutputName(path: []const u8) bool {
+    // Ordinary absolute paths can lose trailing dots and spaces during open.
+    // Atomic publication looks up the basename relative to the parent and
+    // can keep those characters, pointing the two operations at different files.
+    const name = std.fs.path.basenameWindows(path);
+    if (std.mem.trimEnd(u8, name, ". ").len == name.len) return false;
+    return !std.mem.startsWith(u8, path, "\\\\?\\") and !std.os.windows.hasCommonNtPrefix(u8, path);
+}
+
 fn openOutputFile(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.File {
+    if (builtin.os.tag == .windows and ambiguousWindowsOutputName(path)) return error.BadPathName;
     // Windows needs read access to query file identity and kind on this handle.
     return workDir(io).createFile(io, path, .{ .read = builtin.os.tag == .windows, .truncate = false });
 }
@@ -755,12 +801,12 @@ fn openOutputFile(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.Fil
 /// fails is named before the write error, because the tail is then still there.
 fn undoShortWrite(io: std.Io, file: std.Io.File, path: []const u8, length: u64) void {
     const regular = isRegularFile(io, file) catch |err| {
-        printStderr(io, "bc7enc: {s} may be short: cannot stat it to undo the write: {s}\n", .{ path, @errorName(err) });
+        printStderr(io, "bc7enc: {f} may be short: cannot stat it to undo the write: {s}\n", .{ displayPath(path), @errorName(err) });
         return;
     };
     if (!regular) return;
     file.setLength(io, length) catch |err| {
-        printStderr(io, "bc7enc: {s} may be short: cannot restore its length: {s}\n", .{ path, @errorName(err) });
+        printStderr(io, "bc7enc: {f} may be short: cannot restore its length: {s}\n", .{ displayPath(path), @errorName(err) });
     };
 }
 
@@ -770,9 +816,9 @@ fn undoShortWrite(io: std.Io, file: std.Io.File, path: []const u8, length: u64) 
 fn checkContainer(
     bytes: []const u8,
     container: OutputFormat,
-    format: dds.Format,
+    format: texture.Format,
     srgb: bool,
-    levels: []const dds.Level,
+    levels: []const texture.Level,
 ) !void {
     if (levels.len == 0) return error.NoLevels;
     switch (container) {
@@ -794,7 +840,9 @@ fn checkContainer(
             if (header.vk_format != ktx2.vkFormat(format, srgb)) return error.BadHeader;
             if (header.width != levels[0].width or header.height != levels[0].height) return error.LengthMismatch;
             if (header.level_count != levels.len) return error.BadMipCount;
-            const align_to = @max(@as(usize, 4), dds.blockBytes(format));
+            const align_to = @max(@as(usize, 4), texture.blockBytes(format));
+            // Index order is the reverse of payload order. Walk back from EOF.
+            var level_end = bytes.len;
             for (levels, 0..) |level, index| {
                 const entry = ktx2.header_size + index * ktx2.level_index_size;
                 if (entry > bytes.len or ktx2.level_index_size > bytes.len - entry) return error.Truncated;
@@ -804,61 +852,92 @@ fn checkContainer(
                 if (length != level.blocks.len or stored != length) return error.LengthMismatch;
                 if (offset < header.base_data or offset % align_to != 0) return error.BadHeader;
                 if (offset > bytes.len or length > bytes.len - offset) return error.Truncated;
+                if (offset + length != level_end) return error.LengthMismatch;
                 if (!std.mem.eql(u8, bytes[offset..][0..length], level.blocks)) return error.LengthMismatch;
+                level_end = offset;
             }
+            if (level_end - header.base_data >= align_to) return error.LengthMismatch;
         },
     }
 }
 
-/// Write `bytes` beside `dest`, accept them only when the staged file passes
-/// `checkContainer`, then rename over `dest`. `expected` is the destination's
-/// identity from the alias check; a path that now names a different file is
-/// left alone. The previous file stays in place until the rename.
+/// Write `bytes` beside `dest`, verify the staged file byte for byte and
+/// check the verified container with `checkContainer`. Sync the staged file
+/// and recheck `expected`, the destination's identity from the alias check,
+/// before renaming over `dest`.
 fn publishRegularFile(
     io: std.Io,
-    allocator: std.mem.Allocator,
     dir: std.Io.Dir,
     dest: []const u8,
     bytes: []const u8,
     expected: FileIdentity,
+    dest_permissions: std.Io.File.Permissions,
     container: OutputFormat,
-    format: dds.Format,
+    format: texture.Format,
     srgb: bool,
-    levels: []const dds.Level,
+    levels: []const texture.Level,
 ) !void {
-    var atomic = try dir.createFileAtomic(io, dest, .{ .replace = true });
+    const Permissions = std.Io.File.Permissions;
+    // The staged file is visible before the rename and keeps its mode after
+    // publication. Creating it with the default mode can expose an output
+    // whose existing POSIX permissions were more restrictive.
+    const permissions: Permissions = if (comptime @hasDecl(Permissions, "toMode"))
+        .fromMode(dest_permissions.toMode() & Permissions.default_file.toMode())
+    else
+        .default_file;
+    var atomic = try dir.createFileAtomic(io, dest, .{ .replace = true, .permissions = permissions });
     defer atomic.deinit(io);
-    try atomic.file.writePositionalAll(io, bytes, 0);
     if (!atomic.file_exists) return error.LengthMismatch;
     const tmp_name = std.fmt.hex(atomic.file_basename_hex);
-    const staged = try atomic.dir.openFile(io, &tmp_name, .{});
-    var staged_open = true;
-    defer if (staged_open) staged.close(io);
+    var read_file: ?std.Io.File = null;
+    defer if (read_file) |file| file.close(io);
+    if (comptime @hasDecl(Permissions, "toMode")) {
+        const mode = (try atomic.file.stat(io)).permissions.toMode();
+        if (mode & 0o400 == 0) {
+            // Acquire the readback handle while the staging file is empty.
+            // Restore the mode, including the umask, before writing any data.
+            try atomic.file.setPermissions(io, .fromMode(mode | 0o400));
+            read_file = try atomic.dir.openFile(io, &tmp_name, .{});
+            try atomic.file.setPermissions(io, .fromMode(mode));
+        }
+    }
+    try atomic.file.writePositionalAll(io, bytes, 0);
+    if (read_file == null) read_file = try atomic.dir.openFile(io, &tmp_name, .{});
+    const staged = read_file.?;
     // On Windows the write-only atomic handle cannot query file attributes.
     if ((try staged.stat(io)).size != bytes.len) return error.LengthMismatch;
-    const readback = try allocator.alloc(u8, bytes.len);
-    defer allocator.free(readback);
-    const got = try staged.readPositionalAll(io, readback, 0);
-    if (got != bytes.len or !std.mem.eql(u8, readback, bytes)) return error.LengthMismatch;
-    try checkContainer(readback, container, format, srgb, levels);
+    var readback: [64 * 1024]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const chunk = readback[0..@min(readback.len, bytes.len - offset)];
+        const got = try staged.readPositionalAll(io, chunk, offset);
+        if (got != chunk.len or !std.mem.eql(u8, chunk, bytes[offset..][0..chunk.len])) return error.LengthMismatch;
+        offset += chunk.len;
+    }
+    // The file matched every byte, so parse the verified bytes in memory.
+    try checkContainer(bytes, container, format, srgb, levels);
     // Drop this handle before the rename. Windows refuses to replace a file
     // another handle still has open.
     staged.close(io);
-    staged_open = false;
+    read_file = null;
+    try atomic.file.sync(io);
 
-    if (dir.openFile(io, dest, .{})) |existing| {
-        defer existing.close(io);
-        const now = try openFileIdentity(io, existing);
+    // Use the same directory handle as the rename even if the parent path
+    // now resolves to a different directory.
+    if (regularOutputIdentity(io, atomic.dir, atomic.dest_sub_path)) |now| {
         if (!FileIdentity.unchanged(expected, now)) return error.OutputChanged;
     } else |err| switch (err) {
-        error.FileNotFound => {},
+        error.FileNotFound => return atomic.link(io) catch |link_err| switch (link_err) {
+            error.PathAlreadyExists => error.OutputChanged,
+            else => |e| e,
+        },
         else => |e| return e,
     }
     try atomic.replace(io);
 }
 
 fn failRead(io: std.Io, path: []const u8, err: anyerror) noreturn {
-    printStderr(io, "bc7enc: cannot read {s}: {s}\n", .{ path, @errorName(err) });
+    printStderr(io, "bc7enc: cannot read {f}: {s}\n", .{ displayPath(path), @errorName(err) });
     exit(exitFor(err, .cannot_read));
 }
 
@@ -893,29 +972,43 @@ fn warnAlphaInert(io: std.Io, options: *const Options) void {
 /// would leave a batch run without the file that failed, so the path is named
 /// here the way `failRead` names it.
 fn failDecode(io: std.Io, path: []const u8, err: anyerror) noreturn {
-    printStderr(io, "bc7enc: cannot decode {s}: {s}\n", .{ path, @errorName(err) });
+    printStderr(io, "bc7enc: cannot decode {f}: {s}\n", .{ displayPath(path), @errorName(err) });
     exit(exitFor(err, .cannot_decode));
 }
 
-/// Append one row to the CSV file a run shares with other runs.
-///
-/// The row is written at the file's current size, read under an exclusive lock:
-/// the Io API has no append mode, and a positional write at a size two
-/// processes both observed silently drops one of the rows. A filesystem that
-/// cannot lock (`FileLocksUnsupported`, which some network mounts report) still
-/// gets the row, with a warning, because refusing would break a single writer
-/// there; concurrent writers on such a mount are not protected.
-fn appendCsvRow(io: std.Io, file: std.Io.File, path: []const u8, row: []const u8) void {
-    const locked: bool = blk: {
-        file.lock(io, .exclusive) catch |err| switch (err) {
-            error.FileLocksUnsupported => {
-                printStderr(io, "bc7enc: warning: cannot lock {s}: FileLocksUnsupported; a concurrent run sharing it may lose a row\n", .{path});
-                break :blk false;
-            },
-            else => failWrite(io, path, err),
-        };
-        break :blk true;
+fn lockOutput(io: std.Io, file: std.Io.File, path: []const u8) !bool {
+    file.lock(io, .exclusive) catch |err| switch (err) {
+        error.FileLocksUnsupported => {
+            printStderr(io, "bc7enc: warning: cannot lock {f}: FileLocksUnsupported; concurrent runs sharing it may lose data\n", .{displayPath(path)});
+            return false;
+        },
+        else => return err,
     };
+    return true;
+}
+
+/// Keep the truncate, write and any rollback under the same lock. A second
+/// writer can otherwise truncate between writes or leave a tail from a longer
+/// output. Devices and pipes have no regular file contents to replace.
+fn rewriteOutput(io: std.Io, file: std.Io.File, path: []const u8, regular: bool, comptime write: anytype, args: anytype) !void {
+    const locked = if (regular) try lockOutput(io, file, path) else false;
+    defer if (locked) file.unlock(io);
+    if (regular) try file.setLength(io, 0);
+    errdefer if (regular) undoShortWrite(io, file, path, 0);
+
+    var buffer: [4096]u8 = undefined;
+    var writer = file.writer(io, &buffer);
+    @call(.auto, write, .{&writer.interface} ++ args) catch |err| {
+        if (err == error.WriteFailed) return bufferedWriteError(&writer);
+        return err;
+    };
+    writer.interface.flush() catch return bufferedWriteError(&writer);
+}
+
+/// Append at the current file size under the same lock as in-place rewrites.
+/// Two runs that both observe the same size would write at the same offset.
+fn appendCsvRow(io: std.Io, file: std.Io.File, path: []const u8, row: []const u8) void {
+    const locked = lockOutput(io, file, path) catch |err| failWrite(io, path, err);
     defer if (locked) file.unlock(io);
 
     const size = (file.stat(io) catch |err| failWrite(io, path, err)).size;
@@ -925,6 +1018,22 @@ fn appendCsvRow(io: std.Io, file: std.Io.File, path: []const u8, row: []const u8
     file.writePositionalAll(io, row, size) catch |err| {
         undoShortWrite(io, file, path, size);
         failWrite(io, path, err);
+    };
+}
+
+fn readBoundedInput(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize) ![]u8 {
+    if (file.stat(io) catch null) |stat| {
+        if (stat.kind == .file and stat.size > max_bytes) return error.StreamTooLong;
+    }
+    // Streams may have no reported size, and regular files can grow after stat.
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| {
+        if (err == error.ReadFailed) {
+            if (reader.err) |cause| return cause;
+            if (reader.seek_err) |cause| return cause;
+        }
+        return err;
     };
 }
 
@@ -938,9 +1047,7 @@ fn readOpenPng(init: std.process.Init, arena: std.mem.Allocator, path: []const u
     // allocated after the file.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
-    var buffer: [4096]u8 = undefined;
-    var reader = file.reader(init.io, &buffer);
-    const bytes = reader.interface.allocRemaining(scratch.allocator(), .limited(1 << 30)) catch |err| {
+    const bytes = readBoundedInput(init.io, scratch.allocator(), file, max_png_input_bytes) catch |err| {
         failRead(init.io, path, err);
     };
     return png.decode(arena, bytes);
@@ -976,32 +1083,10 @@ const FileIdentity = struct {
         return a.device == b.device and a.inode == b.inode;
     }
 
-    /// Whether `now` is still the file `expected` identified, checked before
-    /// the rename that publishes a container. Different non-zero inodes mean
-    /// the path was replaced, so the previous file is left in place. An inode
-    /// of 0 is not an identity: FAT and exFAT report 0 for every file, and
-    /// `eql` therefore never matches it. Two zeros on one device stay
-    /// unchanged, so a write on that volume still finishes. A zero beside a
-    /// real inode, or two zeros on different devices, is a replacement.
+    /// Recheck the reopened destination before publishing. FAT and exFAT
+    /// report inode 0, so two zeros on the same device count as unchanged.
     fn unchanged(expected: FileIdentity, now: FileIdentity) bool {
-        if (expected.inode == 0 or now.inode == 0) {
-            return expected.inode == now.inode and expected.device == now.device;
-        }
-        return expected.eql(now);
-    }
-
-    /// Whether `now` is still the file `expected` was read from.
-    /// `eql` is the alias check: inode 0 must not match a different path.
-    /// Reopening the destination is the other question. FAT and exFAT report
-    /// 0 for that same file, and treating the pair as a change refuses the
-    /// rename (`OutputChanged`) after a successful encode.
-    fn identityStill(now: FileIdentity, expected: FileIdentity) bool {
-        // Both reads failed to name a file. The path was opened and then
-        // opened again, so this is that file; `eql` would call it a change
-        // and `publishRegularFile` would refuse to rename the container.
-        // A different device, or one real inode, is a replacement.
-        if (now.inode == 0 and expected.inode == 0) return now.device == expected.device;
-        return eql(now, expected);
+        return expected.device == now.device and expected.inode == now.inode;
     }
 };
 
@@ -1017,6 +1102,21 @@ fn pathsNameOneFile(allocator: std.mem.Allocator, a: []const u8, b: []const u8) 
     defer allocator.free(right);
     if (builtin.os.tag == .windows) return std.os.windows.eqlIgnoreCaseWtf8(left, right);
     return std.mem.eql(u8, left, right);
+}
+
+fn pathsMatchBeforeOpen(allocator: std.mem.Allocator, a: []const u8, b: []const u8) !bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (builtin.os.tag != .windows) {
+        // On POSIX, a component before ".." can be a symlink. Only the
+        // filesystem can resolve that pair, so defer to the handle checks.
+        for ([_][]const u8{ a, b }) |path| {
+            var components = std.mem.tokenizeScalar(u8, path, '/');
+            while (components.next()) |component| {
+                if (std.mem.eql(u8, component, "..")) return false;
+            }
+        }
+    }
+    return pathsNameOneFile(allocator, a, b);
 }
 
 /// Whether two opened files are one file. Matching non-zero inodes are
@@ -1046,6 +1146,20 @@ fn openFileIdentity(io: std.Io, file: std.Io.File) !FileIdentity {
         // catches an alias on one filesystem, as the non-Linux path does.
     }
     const stat = try file.stat(io);
+    return .{ .device = 0, .inode = @bitCast(stat.inode) };
+}
+
+/// Inspect the final directory entry without following a substituted symlink
+/// or waiting for a writer on a substituted FIFO.
+fn regularOutputIdentity(io: std.Io, dir: std.Io.Dir, path: []const u8) !FileIdentity {
+    if (builtin.os.tag == .linux) {
+        const file = try dir.openFile(io, path, .{ .path_only = true, .follow_symlinks = false });
+        defer file.close(io);
+        if ((try file.stat(io)).kind != .file) return error.OutputChanged;
+        return openFileIdentity(io, file);
+    }
+    const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.OutputChanged;
     return .{ .device = 0, .inode = @bitCast(stat.inode) };
 }
 
@@ -1117,7 +1231,7 @@ fn refuseRoleCollision(allocator: std.mem.Allocator, io: std.Io, writer: []const
             failWrite(io, writer_path, err);
         };
         if (same) {
-            failUsage(io, "bc7enc: {s}Is{s}: {s} and {s} are the same file\n", .{ writer, role.label, writer_path, role.path });
+            failUsage(io, "bc7enc: {s}Is{s}: {f} and {f} are the same file\n", .{ writer, role.label, displayPath(writer_path), displayPath(role.path) });
         }
     }
 }
@@ -1130,7 +1244,7 @@ fn refuseIfSame(allocator: std.mem.Allocator, io: std.Io, name: []const u8, a_id
 }
 
 fn refuseAlias(io: std.Io, name: []const u8, a: []const u8, b: []const u8) noreturn {
-    failUsage(io, "bc7enc: {s}: {s} and {s} are the same file\n", .{ name, a, b });
+    failUsage(io, "bc7enc: {s}: {f} and {f} are the same file\n", .{ name, displayPath(a), displayPath(b) });
 }
 
 /// What the command line asked for: a run, or one of the two flags that stop
@@ -1230,12 +1344,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !ParsedArgs {
         } else if (std.mem.eql(u8, arg, "--scalar-filterbank")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
-            options.scalar_filterbank = if (std.mem.eql(u8, args[i], "on"))
-                true
-            else if (std.mem.eql(u8, args[i], "off"))
-                false
-            else
-                return error.BadScalarFilterbank;
+            options.scalar_filterbank = parseOnOff(args[i]) orelse return error.BadScalarFilterbank;
             options.scalar_filterbank_set = true;
         } else if (std.mem.eql(u8, arg, "--scalar-mode6-only")) {
             options.scalar_mode6_only = true;
@@ -1295,13 +1404,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !ParsedArgs {
         } else if (std.mem.eql(u8, arg, "--bc45-hq")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
-            if (std.mem.eql(u8, args[i], "on")) {
-                options.bc45.hq = true;
-            } else if (std.mem.eql(u8, args[i], "off")) {
-                options.bc45.hq = false;
-            } else {
-                return error.BadBc45Hq;
-            }
+            options.bc45.hq = parseOnOff(args[i]) orelse return error.BadBc45Hq;
         } else if (std.mem.eql(u8, arg, "--bc45-modes")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
@@ -1449,18 +1552,18 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !ParsedArgs {
     // file the run reads, so an output over it is refused the same way;
     // the *input* may be its own mask, which just copies its green channel into
     // its alpha.
-    if (try pathsNameOneFile(arena, options.input, options.output)) return error.InputIsOutput;
+    if (try pathsMatchBeforeOpen(arena, options.input, options.output)) return error.InputIsOutput;
     if (options.alpha_from) |alpha| {
-        if (try pathsNameOneFile(arena, alpha, options.output)) return error.AlphaIsOutput;
+        if (try pathsMatchBeforeOpen(arena, alpha, options.output)) return error.AlphaIsOutput;
         if (options.unpack) |unpack| {
-            if (try pathsNameOneFile(arena, alpha, unpack)) return error.AlphaIsUnpack;
+            if (try pathsMatchBeforeOpen(arena, alpha, unpack)) return error.AlphaIsUnpack;
         }
     }
     if (options.unpack) |unpack| {
         // The unpacked PNG must not overwrite the source or the container it
         // was decoded from.
-        if (try pathsNameOneFile(arena, unpack, options.input)) return error.InputIsOutput;
-        if (try pathsNameOneFile(arena, unpack, options.output)) return error.UnpackIsOutput;
+        if (try pathsMatchBeforeOpen(arena, unpack, options.input)) return error.InputIsOutput;
+        if (try pathsMatchBeforeOpen(arena, unpack, options.output)) return error.UnpackIsOutput;
     }
     return .{ .options = options };
 }
@@ -1477,16 +1580,8 @@ fn inferFormat(path: []const u8) OutputFormat {
 }
 
 fn defaultOutput(allocator: std.mem.Allocator, input: []const u8, extension: []const u8) ![]u8 {
-    var end = input.len;
-    if (std.mem.lastIndexOfScalar(u8, input, '.')) |dot| {
-        const slash = std.mem.lastIndexOfAny(u8, input, "/\\");
-        const name_start = if (slash) |at| at + 1 else 0;
-        // A dot that begins the final component names a hidden file. It is
-        // not an extension, so `dir/.photo` stays `dir/.photo.dds` rather
-        // than collapsing to `dir/.dds`.
-        if (dot > name_start) end = dot;
-    }
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ input[0..end], extension });
+    const stem = std.mem.cutSuffix(u8, input, std.fs.path.extension(input)) orelse input;
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, extension });
 }
 
 const extractBlock = image.extractBlock;
@@ -1495,7 +1590,7 @@ const buildBlockTexels = image.blockTexels;
 /// Encode one image level in the requested block format, in block-major order.
 const BlockJob = struct {
     img: image.Image,
-    format: dds.Format,
+    format: texture.Format,
     bc1: Bc1Options,
     bc45: Bc45Options,
     blocks: []u8,
@@ -1595,10 +1690,17 @@ fn encodeBlocks(allocator: std.mem.Allocator, job: *const BlockJob, count: usize
     for (workers[0..spawned]) |worker_thread| worker_thread.join();
 }
 
+/// Return a row-major block payload for `img`, repeating the edge texels in
+/// partial blocks. The caller frees the result with `allocator`.
+///
+/// For BC1 or BC3, call `rgbcx.init(bc1.approx)` before encoding. The block
+/// encoder reads the shared tables, so select the approximation before
+/// starting concurrent encodes and keep it fixed while they run.
+/// The BC7 path uses a temporary arena for its block-major texels and workers.
 pub fn encodeLevel(
     allocator: std.mem.Allocator,
     img: image.Image,
-    format: dds.Format,
+    format: texture.Format,
     bc7: Bc7Options,
     threads: usize,
     bc1: Bc1Options,
@@ -1628,7 +1730,7 @@ pub fn encodeLevel(
     }
     const blocks_x = (std.math.add(usize, img.width, 3) catch return error.LengthMismatch) / 4;
     const blocks_y = (std.math.add(usize, img.height, 3) catch return error.LengthMismatch) / 4;
-    const block_bytes = dds.blockBytes(format);
+    const block_bytes = texture.blockBytes(format);
     const block_count = std.math.mul(usize, blocks_x, blocks_y) catch return error.LengthMismatch;
     const blocks = try allocator.alloc(u8, std.math.mul(usize, block_count, block_bytes) catch return error.LengthMismatch);
     errdefer allocator.free(blocks);
@@ -1683,21 +1785,44 @@ fn paddedTexels(level: image.Image) usize {
     return ((level.width + 3) / 4) * ((level.height + 3) / 4) * 16;
 }
 
+/// Place the selected source channels in the slots used by the decoders
+/// and the report's channel labels: R for BC4, and R and G for BC5.
+fn measurementSource(
+    allocator: std.mem.Allocator,
+    pixels: []const image.Rgba8,
+    format: texture.Format,
+    bc45: Bc45Options,
+) ![]const image.Rgba8 {
+    const channels: [2]usize = switch (format) {
+        .bc4 => .{ bc45.bc4_channel, 1 },
+        .bc5 => .{ bc45.bc5_chan0, bc45.bc5_chan1 },
+        else => return pixels,
+    };
+    if (channels[0] == 0 and channels[1] == 1) return pixels;
+
+    const reference = try allocator.alloc(image.Rgba8, pixels.len);
+    for (pixels, reference) |pixel, *out| {
+        out.* = .{ pixel[channels[0]], pixel[channels[1]], pixel[2], pixel[3] };
+    }
+    return reference;
+}
+
 fn measureLevel0(
     level: image.Image,
     blocks: []const u8,
-    format: dds.Format,
+    format: texture.Format,
     bc1: Bc1Options,
+    bc45: Bc45Options,
+    unpacked: ?[]const image.Rgba8,
 ) !Level0Measurement {
-    // The decoded picture and the deflate buffer exist only to be reduced to
-    // two numbers. Keeping them on the process arena retains another copy of
-    // the image after the report is written.
+    // Keep the measurement's temporary buffers off the process arena.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const temp = scratch.allocator();
-    const pixels = try decodeTopLevel(temp, level, format, blocks, bc1);
+    const pixels = unpacked orelse try decodeTopLevel(temp, level, format, blocks, bc1);
+    const reference = try measurementSource(temp, level.pixels, format, bc45);
     return .{
-        .metrics = report.metrics(level.pixels, pixels),
+        .metrics = report.metrics(reference, pixels),
         .deflate_bytes = try report.deflateSize(temp, blocks),
     };
 }
@@ -1707,13 +1832,13 @@ fn measureLevel0(
 fn decodeTopLevel(
     allocator: std.mem.Allocator,
     level: image.Image,
-    format: dds.Format,
+    format: texture.Format,
     blocks: []const u8,
     bc1: Bc1Options,
 ) ![]image.Rgba8 {
     const blocks_x = (level.width + 3) / 4;
     const blocks_y = (level.height + 3) / 4;
-    const block_bytes = dds.blockBytes(format);
+    const block_bytes = texture.blockBytes(format);
     if (blocks.len != blocks_x * blocks_y * block_bytes) return error.LengthMismatch;
 
     const pixels = try allocator.alloc(image.Rgba8, level.width * level.height);
@@ -1755,7 +1880,7 @@ pub fn run(init: std.process.Init) !void {
     };
     const options = switch (parsed) {
         .help => {
-            try usage(init.io, help_text);
+            try writeText(init.io, .stdout(), help_text);
             exit(.ok);
         },
         .version => {
@@ -1765,16 +1890,14 @@ pub fn run(init: std.process.Init) !void {
         .options => |chosen| chosen,
     };
 
-    // Select the BC1 approximation once, before any encoding: its tables are
-    // global state, and this is where upstream's encoder initialises them.
-    // The sweep just below encodes on worker threads, so those tables have to
-    // name this approximation first; a BC1 or BC3 row then matches one run.
-    // A sweep encodes through the same path, so the tables have to exist
-    // before it starts. Leaving this until after the sweep return made every
-    // BC1 and BC3 sweep build the ideal tables on the first block and ignore
-    // `--bc1-approx`, while its RDO scoring and PSNR still used the requested
-    // decode.
-    rgbcx.init(options.bc1.approx);
+    // Select the BC1 approximation before either the single-image run or the
+    // sweep starts workers. Basic BC5 also enters rgbcx's initialization path.
+    const needs_rgbcx_init = switch (options.pixel_format) {
+        .bc1, .bc1_rgba, .bc3 => true,
+        .bc5 => !options.bc45.hq,
+        .bc4, .bc7 => false,
+    };
+    if (needs_rgbcx_init) rgbcx.init(options.bc1.approx);
 
     if (options.sweep != null) return runSweep(init, arena, &options);
 
@@ -1792,13 +1915,13 @@ pub fn run(init: std.process.Init) !void {
     const decoded = readOpenPng(init, arena, options.input, input_file) catch |err| {
         failDecode(init.io, options.input, err);
     };
+    const source_image = image.Image.init(decoded.width, decoded.height, decoded.pixels);
 
     // The alpha mask is read the same way and its handle is kept open so no
     // output can be checked against a reused inode instead of the file read.
     var alpha_file: ?std.Io.File = null;
     defer if (alpha_file) |file| file.close(init.io);
     var alpha_identity: ?FileIdentity = null;
-    var alpha_decoded: ?png.DecodedImage = null;
     if (options.alpha_from) |path| {
         refuseReservedDevice(init.io, path, true);
         const file = workDir(init.io).openFile(init.io, path, .{}) catch |err| {
@@ -1808,22 +1931,20 @@ pub fn run(init: std.process.Init) !void {
         alpha_identity = openFileIdentity(init.io, file) catch |err| {
             failRead(init.io, path, err);
         };
-        alpha_decoded = readOpenPng(init, arena, path, file) catch |err| {
+        const mask_allocator = std.heap.page_allocator;
+        const mask = readOpenPng(init, mask_allocator, path, file) catch |err| {
             failDecode(init.io, path, err);
         };
-    }
+        defer mask.deinit(mask_allocator);
 
-    const source_image = image.Image.init(decoded.width, decoded.height, decoded.pixels);
-    // Upstream applies its `-a` before the y-flip, so a mask is pasted into the
-    // source unflipped and the two are flipped together. Doing it the other way
-    // would rotate the mask against the picture.
-    if (alpha_decoded) |mask| {
+        // Upstream applies its `-a` before the y-flip, so the mask is pasted
+        // into the source unflipped and the two are flipped together.
         const covered = image.applyAlphaFrom(source_image, image.Image.init(mask.width, mask.height, mask.pixels)) catch |err| {
-            printStderr(init.io, "bc7enc: --alpha-from {s}: {s}\n", .{ options.alpha_from.?, @errorName(err) });
+            printStderr(init.io, "bc7enc: --alpha-from {f}: {s}\n", .{ displayPath(path), @errorName(err) });
             exit(.failed);
         };
-        const line = try std.fmt.allocPrint(arena, "alpha: {s} {d}x{d}, covered {d}x{d}\n", .{
-            options.alpha_from.?,
+        const line = try std.fmt.allocPrint(arena, "alpha: {f} {d}x{d}, covered {d}x{d}\n", .{
+            displayPath(path),
             mask.width,
             mask.height,
             covered.width,
@@ -1840,7 +1961,7 @@ pub fn run(init: std.process.Init) !void {
     // output and leaves no file, instead of encoding and then returning an
     // error with no path.
     const output_format = options.format orelse inferFormat(options.output);
-    const container_format: dds.Format = if (options.pixel_format == .bc1 and (options.bc1.allow_3color or options.bc1.transparent_black))
+    const container_format: texture.Format = if (options.pixel_format == .bc1 and (options.bc1.allow_3color or options.bc1.transparent_black))
         .bc1_rgba
     else
         options.pixel_format;
@@ -1891,7 +2012,7 @@ pub fn run(init: std.process.Init) !void {
     const start = std.Io.Clock.awake.now(init.io);
 
     const block_list = try arena.alloc([]u8, levels.len);
-    const dds_levels = try arena.alloc(dds.Level, levels.len);
+    const dds_levels = try arena.alloc(texture.Level, levels.len);
     for (levels, 0..) |level, index| {
         block_list[index] = try encodeLevel(arena, level, options.pixel_format, bc7_options, options.threads, options.bc1, options.bc45);
         dds_levels[index] = .{ .width = level.width, .height = level.height, .blocks = block_list[index] };
@@ -1913,8 +2034,10 @@ pub fn run(init: std.process.Init) !void {
         if (scored_elsewhere) {
             printStderr(init.io, "bc7enc: warning: RDO scores BC4 on red and BC5 on red and green, so it optimises a channel this block does not store\n", .{});
         }
+        const passes_per_block = rdoPassesPerBlock(options.pixel_format);
+        const count_unit = if (passes_per_block == 2) "block components" else "blocks";
         var total_modified: u64 = 0;
-        var total_blocks: u64 = 0;
+        var total_passes: u64 = 0;
         // Block texels and the pass's channel buffers are one level at a time.
         // The process arena would keep every level's copy until the run ends.
         var rdo_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1935,31 +2058,34 @@ pub fn run(init: std.process.Init) !void {
                 rdoSettings(&options),
                 .{ .allow_3color = options.bc1.allow_3color, .transparent_black = options.bc1.transparent_black, .approx = ertApprox(options.bc1.approx) },
             );
+            const passes = @as(u64, blocks_x) * blocks_y * passes_per_block;
             total_modified += modified;
-            total_blocks += blocks_x * blocks_y;
+            total_passes += passes;
             if (options.rdo.debug_output) {
                 var rdo_buffer: [256]u8 = undefined;
-                const rdo_line = try std.fmt.bufPrint(&rdo_buffer, "rdo: level {d}: modified {d}/{d} blocks ({d:.2}%)\n", .{
+                const rdo_line = try std.fmt.bufPrint(&rdo_buffer, "rdo: level {d}: modified {d}/{d} {s} ({d:.2}%)\n", .{
                     index,
                     modified,
-                    blocks_x * blocks_y,
-                    percent(modified, blocks_x * blocks_y),
+                    passes,
+                    count_unit,
+                    percent(modified, passes),
                 });
-                try writeStderr(init.io, rdo_line);
+                try writeText(init.io, .stderr(), rdo_line);
             }
         }
         if (options.rdo.debug_output and levels.len > 1) {
             var rdo_buffer: [256]u8 = undefined;
-            const rdo_line = try std.fmt.bufPrint(&rdo_buffer, "rdo: total: modified {d}/{d} blocks ({d:.2}%)\n", .{
+            const rdo_line = try std.fmt.bufPrint(&rdo_buffer, "rdo: total: modified {d}/{d} {s} ({d:.2}%)\n", .{
                 total_modified,
-                total_blocks,
-                percent(total_modified, total_blocks),
+                total_passes,
+                count_unit,
+                percent(total_modified, total_passes),
             });
-            try writeStderr(init.io, rdo_line);
+            try writeText(init.io, .stderr(), rdo_line);
         }
     }
 
-    try dds.validateChain(container_format, dds_levels);
+    try texture.validateChain(container_format, dds_levels);
     // Fail before the output file is created: a DDS header cannot describe a
     // level past 32 bits, and KTX2 has no such limit.
     if (output_format == .dds and !dds.linearSizeFits(container_format, decoded.width, decoded.height))
@@ -2060,7 +2186,8 @@ pub fn run(init: std.process.Init) !void {
     // the header parser, so a rejected write leaves the previous file. A
     // symlink is written through the handle that was opened, which is its
     // target; renaming the link path would replace the link instead.
-    const out_regular = isRegularFile(init.io, out_file) catch |err| failWrite(init.io, options.output, err);
+    const out_stat = out_file.stat(init.io) catch |err| failWrite(init.io, options.output, err);
+    const out_regular = out_stat.kind == .file;
     const out_link = if (!out_regular) false else blk: {
         const listed = workDir(init.io).statFile(init.io, options.output, .{ .follow_symlinks = false }) catch |err| {
             failWrite(init.io, options.output, err);
@@ -2084,26 +2211,14 @@ pub fn run(init: std.process.Init) !void {
         const identity = out_identity;
         out_file.close(init.io);
         out_open = false;
-        publishRegularFile(init.io, arena, workDir(init.io), options.output, staged_out.written(), identity, output_format, container_format, options.srgb, dds_levels) catch |err| {
+        publishRegularFile(init.io, workDir(init.io), options.output, staged_out.written(), identity, out_stat.permissions, output_format, container_format, options.srgb, dds_levels) catch |err| {
             failWrite(init.io, options.output, err);
         };
     } else {
         checkContainer(staged_out.written(), output_format, container_format, options.srgb, dds_levels) catch |err| {
             failWrite(init.io, options.output, err);
         };
-        if (out_regular) {
-            out_file.setLength(init.io, 0) catch |err| {
-                failWrite(init.io, options.output, err);
-            };
-        }
-        var out_buffer: [4096]u8 = undefined;
-        var out_writer = out_file.writer(init.io, &out_buffer);
-        out_writer.interface.writeAll(staged_out.written()) catch |err| {
-            if (out_regular) undoShortWrite(init.io, out_file, options.output, 0);
-            failWrite(init.io, options.output, err);
-        };
-        out_writer.interface.flush() catch |err| {
-            if (out_regular) undoShortWrite(init.io, out_file, options.output, 0);
+        rewriteOutput(init.io, out_file, options.output, out_regular, std.Io.Writer.writeAll, .{staged_out.written()}) catch |err| {
             failWrite(init.io, options.output, err);
         };
     }
@@ -2122,9 +2237,11 @@ pub fn run(init: std.process.Init) !void {
     }
     const elapsed_ms: i64 = start.durationTo(end).toMilliseconds();
 
+    var unpacked_level0: ?[]const image.Rgba8 = null;
     if (options.unpack) |unpack| {
         const level = levels[options.unpack_level];
         const pixels = try decodeTopLevel(arena, level, container_format, block_list[options.unpack_level], options.bc1);
+        if (options.unpack_level == 0) unpacked_level0 = pixels;
         // Encode before truncating. A failure while compressing is the
         // allocator; emptying the previous unpack first would destroy it.
         var png_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -2135,23 +2252,12 @@ pub fn run(init: std.process.Init) !void {
             failWrite(init.io, unpack, reported);
         };
         const file = unpack_file.?;
-        if (isRegularFile(init.io, file) catch |err| failWrite(init.io, unpack, err)) {
-            file.setLength(init.io, 0) catch |err| {
-                failWrite(init.io, unpack, err);
-            };
-        }
-        var unpack_buffer: [4096]u8 = undefined;
-        var unpack_writer = file.writer(init.io, &unpack_buffer);
-        unpack_writer.interface.writeAll(png_out.written()) catch |err| {
-            undoShortWrite(init.io, file, unpack, 0);
+        const regular = isRegularFile(init.io, file) catch |err| failWrite(init.io, unpack, err);
+        rewriteOutput(init.io, file, unpack, regular, std.Io.Writer.writeAll, .{png_out.written()}) catch |err| {
             failWrite(init.io, unpack, err);
         };
-        unpack_writer.interface.flush() catch |err| {
-            undoShortWrite(init.io, file, unpack, 0);
-            failWrite(init.io, unpack, err);
-        };
-        const unpack_line = try std.fmt.allocPrint(arena, "wrote {s}: {d}x{d} RGBA, level {d}\n", .{
-            unpack,
+        const unpack_line = try std.fmt.allocPrint(arena, "wrote {f}: {d}x{d} RGBA, level {d}\n", .{
+            displayPath(unpack),
             level.width,
             level.height,
             options.unpack_level,
@@ -2159,14 +2265,14 @@ pub fn run(init: std.process.Init) !void {
         try statusLine(init.io, unpack_line, stdoutCarriesData(&options));
     }
 
-    // One measurement of level 0 serves both the report and the per-run CSV
-    // row, so neither pays for a second decode or a second deflate.
+    // Share the level 0 measurement between the report and CSV, using the
+    // unpacked pixels when the PNG also came from level 0.
     var level0: ?Level0Measurement = null;
     if (options.report != null or options.csv != null) {
-        level0 = try measureLevel0(levels[0], block_list[0], container_format, options.bc1);
+        level0 = try measureLevel0(levels[0], block_list[0], container_format, options.bc1, options.bc45, unpacked_level0);
     }
 
-    if (options.csv) |csv_path| {
+    const csv_row = if (options.csv != null) blk: {
         const m = level0.?.metrics;
         const texels = paddedTexels(levels[0]);
         const rate = if (texels == 0)
@@ -2177,20 +2283,14 @@ pub fn run(init: std.process.Init) !void {
         // the format carries them, its own channels otherwise, so a BC4 row is
         // not a measurement of decoded zeros.
         const psnr = report.pooledColourPsnr(m, report.carriedChannels(options.pixel_format));
-        const row = try std.fmt.allocPrint(arena, "{d:.6},{d:.6},{d:.6}\n", .{ options.rdo.lambda, rate, psnr });
-        if (std.mem.eql(u8, csv_path, "-")) {
-            // `-` is stdout, as it is for --report and --sweep: a reader piping
-            // the row should not find a file named `-` in the working directory.
-            var csv_buffer_out: [512]u8 = undefined;
-            var csv_stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &csv_buffer_out);
-            try csv_stdout.interface.writeAll(row);
-            try csv_stdout.interface.flush();
-        } else {
-            // Batch runs share a row file, so the size and the row have to be
-            // one critical section: two writers that both read size N write at
-            // N, and one row is lost.
-            appendCsvRow(init.io, csv_file.?, csv_path, row);
-        }
+        break :blk try std.fmt.allocPrint(arena, "{d:.6},{d:.6},{d:.6}\n", .{ options.rdo.lambda, rate, psnr });
+    } else null;
+    if (csv_to_stdout) {
+        // When both measurements go to stdout, the CSV row goes first.
+        var csv_buffer_out: [512]u8 = undefined;
+        var csv_stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &csv_buffer_out);
+        csv_stdout.interface.writeAll(csv_row.?) catch |err| failWrite(init.io, "stdout", err);
+        csv_stdout.interface.flush() catch |err| failWrite(init.io, "stdout", err);
     }
 
     if (options.report) |report_path| {
@@ -2214,31 +2314,36 @@ pub fn run(init: std.process.Init) !void {
             .bc5 => "bc5",
             .bc7 => "bc7",
         };
+        const carried = report.carriedChannels(container_format);
 
         if (std.mem.eql(u8, report_path, "-")) {
             var report_buffer: [4096]u8 = undefined;
             var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &report_buffer);
-            try report.write(&stdout_writer.interface, options.input, level.width, level.height, paddedTexels(level), format_name, report.carriedChannels(options.pixel_format), levels.len, report_threads, block_list[0].len, deflate_bytes, metrics, modes);
-            try stdout_writer.interface.flush();
+            report.write(&stdout_writer.interface, options.input, level.width, level.height, paddedTexels(level), format_name, carried, levels.len, report_threads, block_list[0].len, deflate_bytes, metrics, modes) catch |err| {
+                failWrite(init.io, "stdout", err);
+            };
+            stdout_writer.interface.flush() catch |err| failWrite(init.io, "stdout", err);
         } else {
             const file = report_file.?;
-            if (isRegularFile(init.io, file) catch |err| failWrite(init.io, report_path, err)) {
-                file.setLength(init.io, 0) catch |err| {
-                    failWrite(init.io, report_path, err);
-                };
-            }
-            var report_buffer: [4096]u8 = undefined;
-            var file_writer = file.writer(init.io, &report_buffer);
-            report.write(&file_writer.interface, options.input, level.width, level.height, paddedTexels(level), format_name, report.carriedChannels(options.pixel_format), levels.len, report_threads, block_list[0].len, deflate_bytes, metrics, modes) catch |err| {
-                undoShortWrite(init.io, file, report_path, 0);
+            const regular = isRegularFile(init.io, file) catch |err| failWrite(init.io, report_path, err);
+            rewriteOutput(init.io, file, report_path, regular, report.write, .{
+                options.input,
+                level.width,
+                level.height,
+                paddedTexels(level),
+                format_name,
+                carried,
+                levels.len,
+                report_threads,
+                block_list[0].len,
+                deflate_bytes,
+                metrics,
+                modes,
+            }) catch |err| {
                 failWrite(init.io, report_path, err);
             };
-            file_writer.interface.flush() catch |err| {
-                undoShortWrite(init.io, file, report_path, 0);
-                failWrite(init.io, report_path, err);
-            };
-            const report_line = try std.fmt.allocPrint(arena, "wrote {s}: {d}x{d} report\n", .{
-                report_path,
+            const report_line = try std.fmt.allocPrint(arena, "wrote {f}: {d}x{d} report\n", .{
+                displayPath(report_path),
                 level.width,
                 level.height,
             });
@@ -2246,17 +2351,24 @@ pub fn run(init: std.process.Init) !void {
         }
     }
 
-    const line = try std.fmt.allocPrint(arena, "wrote {s}: {d}x{d}, {d} level(s), {d} ms\n", .{
-        options.output,
+    const line = try std.fmt.allocPrint(arena, "wrote {f}: {d}x{d}, {d} level(s), {d} ms\n", .{
+        displayPath(options.output),
         decoded.width,
         decoded.height,
         levels.len,
         elapsed_ms,
     });
     try statusLine(init.io, line, stdoutCarriesData(&options));
+    // A row in a batch log records a successful run. Add it after the other
+    // outputs have finished, including a report sent to stdout.
+    if (csv_file) |file| appendCsvRow(init.io, file, options.csv.?, csv_row.?);
 }
 
 const testing = std.testing;
+
+test "diagnostic paths escape controls and preserve UTF-8" {
+    try testing.expectFmt("caf\xc3\xa9\\x0a\\x0d\\x1b[0m.png", "{f}", .{displayPath("caf\xc3\xa9\n\r\x1b[0m.png")});
+}
 
 /// The options a parse produced, for tests that expect a run rather than the
 /// help or version flag.
@@ -2311,6 +2423,18 @@ test "a listing BOM is encoding, not part of the first path" {
     // An odd-length file cannot be UTF-16, even if it starts with those bytes.
     const odd = try listingPaths(arena, "\xff\xfeabc");
     try testing.expectEqualStrings("\xff\xfeabc", odd[0]);
+}
+
+test "Windows sweep paths use the UTF-16 path limit" {
+    const max_units = std.os.windows.PATH_MAX_WIDE;
+    const long_line: [max_units + 1]u8 = @splat('a');
+    const paths = try listingPaths(testing.allocator, &long_line);
+    defer testing.allocator.free(paths);
+    try testing.expectError(error.NameTooLong, checkWindowsSweepPath(paths[0]));
+    try checkWindowsSweepPath(paths[0][0..max_units]);
+
+    const multibyte: [max_units / 2 + 1][2]u8 = @splat(.{ 0xc3, 0xa9 });
+    try checkWindowsSweepPath(std.mem.sliceAsBytes(&multibyte));
 }
 
 /// One fuzz input: a sweep listing. A UTF-16 BOM decodes to the same WTF-8 a
@@ -2422,9 +2546,16 @@ test "a sweep header quotes a basename that would split a column" {
 
     var quote_buf: [2048]u8 = undefined;
     var quote_writer: std.Io.Writer = .fixed(&quote_buf);
-    const quoted = [_][]const u8{"a\"b.png"};
+    const quoted = [_][]const u8{"a\"b\x1b.png"};
     try writeSweepCsv(&quote_writer, &quoted, &rates_one, &psnrs_one);
-    try testing.expect(std.mem.indexOf(u8, quote_writer.buffered(), "\"a\"\"b.png Rate\"") != null);
+    try testing.expect(std.mem.indexOf(u8, quote_writer.buffered(), "\"a\"\"b\\x1b.png Rate\"") != null);
+
+    var formula_buf: [2048]u8 = undefined;
+    var formula_writer: std.Io.Writer = .fixed(&formula_buf);
+    const formula_names = [_][]const u8{ "dir/=shot.png", "dir/ ＋angle,side.png" };
+    try writeSweepCsv(&formula_writer, &formula_names, &rates, &psnrs);
+    try testing.expect(std.mem.startsWith(u8, formula_writer.buffered(), "lambda, avg_rate, avg_psnr,\\=shot.png Rate,\\ =shot.png PSNR," ++
+        "\"\\ ＋angle,side.png Rate\",\"\\  ＋angle,side.png PSNR\"\n"));
 }
 
 test "the help and version flags are honoured in any position" {
@@ -2475,7 +2606,7 @@ fn expectExampleOptions(options: Options, argv: []const []const u8) !void {
             try testing.expect(options.srgb);
         } else if (std.mem.eql(u8, arg, "--pixel-format")) {
             i += 1;
-            const want: dds.Format = if (std.mem.eql(u8, argv[i], "bc1"))
+            const want: texture.Format = if (std.mem.eql(u8, argv[i], "bc1"))
                 .bc1
             else if (std.mem.eql(u8, argv[i], "bc3"))
                 .bc3
@@ -2665,6 +2796,42 @@ test "a short BC4 band matches one thread when the destination starts as noise" 
     try testing.expectEqualSlices(u8, &one, &many);
 }
 
+test "BC4 worker bands cover uneven levels byte for byte" {
+    const width = 9;
+    const blocks_x = 3;
+    const block_bytes = 8;
+    var pixels: [width * 9]image.Rgba8 = undefined;
+    for (&pixels, 0..) |*pixel, i| pixel.* = .{ @truncate(i * 17), 30, 40, 255 };
+
+    const cases = [_]struct { height: usize, threads: usize }{
+        .{ .height = 9, .threads = 4 }, // Nine blocks across four uneven bands.
+        .{ .height = 1, .threads = 8 }, // Three blocks and eight requested workers.
+    };
+    for (cases) |case| {
+        const count = blocks_x * ((case.height + 3) / 4);
+        const len = count * block_bytes;
+        var one: [9 * block_bytes]u8 = @splat(0x5A);
+        var many: [9 * block_bytes]u8 = @splat(0xA5);
+        var job: BlockJob = .{
+            .img = image.Image.init(width, case.height, pixels[0 .. width * case.height]),
+            .format = .bc4,
+            .bc1 = .{},
+            .bc45 = .{ .hq = false },
+            .blocks = one[0..len],
+            .blocks_x = blocks_x,
+            .block_bytes = block_bytes,
+        };
+        try encodeBlocks(testing.allocator, &job, count, 1);
+        job.blocks = many[0..len];
+
+        // The single-thread branch bypasses the worker allocation.
+        try testing.expectError(error.OutOfMemory, encodeBlocks(std.mem.Allocator.failing, &job, count, case.threads));
+        try testing.expect(std.mem.allEqual(u8, job.blocks, 0xA5));
+        try encodeBlocks(testing.allocator, &job, count, case.threads);
+        try testing.expectEqualSlices(u8, one[0..len], many[0..len]);
+    }
+}
+
 test "the threaded BC1-BC5 encoder matches the single-threaded one" {
     const allocator = testing.allocator;
     const decoded = try png.decode(allocator, @embedFile("png/fixtures/rgb8_filters_7x5.png"));
@@ -2672,12 +2839,45 @@ test "the threaded BC1-BC5 encoder matches the single-threaded one" {
     const img = image.Image.init(decoded.width, decoded.height, decoded.pixels);
     const params = bc7e.Params.fast(.linear);
 
-    for ([_]dds.Format{ .bc1, .bc3, .bc4, .bc5 }) |format| {
+    for ([_]texture.Format{ .bc1, .bc3, .bc4, .bc5 }) |format| {
         const one = try encodeLevel(allocator, img, format, .{ .params = &params }, 1, .{}, .{});
         defer allocator.free(one);
         const many = try encodeLevel(allocator, img, format, .{ .params = &params }, 4, .{}, .{});
         defer allocator.free(many);
         try testing.expectEqualSlices(u8, one, many);
+    }
+}
+
+test "BC1-BC5 worker bands cover uneven block ranges byte for byte" {
+    var pixels: [9 * 9]image.Rgba8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x42414e44);
+    prng.random().bytes(std.mem.sliceAsBytes(&pixels));
+
+    for ([_]usize{ 9, 1 }) |height| {
+        const img = image.Image.init(9, height, pixels[0 .. 9 * height]);
+        const count = 3 * ((height + 3) / 4);
+        const threads: usize = if (height == 9) 4 else 8;
+        for ([_]texture.Format{ .bc1, .bc1_rgba, .bc3, .bc4, .bc5 }) |format| {
+            const block_bytes = texture.blockBytes(format);
+            const len = count * block_bytes;
+            var one: [9 * 16]u8 = @splat(0x5A);
+            var many: [9 * 16]u8 = @splat(0xA5);
+            var job = BlockJob{
+                .img = img,
+                .format = format,
+                .bc1 = .{ .allow_3color = format == .bc1_rgba, .transparent_black = format == .bc1_rgba },
+                .bc45 = .{},
+                .blocks = one[0..len],
+                .blocks_x = 3,
+                .block_bytes = block_bytes,
+            };
+            try encodeBlocks(std.mem.Allocator.failing, &job, count, 1);
+            job.blocks = many[0..len];
+            // Only the worker path allocates. A silent fallback would succeed.
+            try testing.expectError(error.OutOfMemory, encodeBlocks(std.mem.Allocator.failing, &job, count, threads));
+            try encodeBlocks(testing.allocator, &job, count, threads);
+            try testing.expectEqualSlices(u8, one[0..len], many[0..len]);
+        }
     }
 }
 
@@ -2805,20 +3005,11 @@ test "an inode of zero is not a file identity" {
     // still refuses an output that is the picture just read.
     const unknown: FileIdentity = .{ .device = 0, .inode = 0 };
     try testing.expect(!unknown.eql(unknown));
-    // The publish check reopens the path it just created. On a volume that
-    // reports inode 0, both reads are 0 and the file was not replaced.
-    // `eql` answers a different question, and using it here drops the encode.
-    try testing.expect(FileIdentity.identityStill(unknown, unknown));
-    try testing.expect(!FileIdentity.identityStill(unknown, .{ .device = 1, .inode = 0 }));
-    try testing.expect(!FileIdentity.identityStill(.{ .device = 0, .inode = 4 }, unknown));
     const named: FileIdentity = .{ .device = 0, .inode = 5 };
-    try testing.expect(FileIdentity.identityStill(named, named));
-    try testing.expect(!FileIdentity.identityStill(named, .{ .device = 0, .inode = 6 }));
     try testing.expect(named.eql(named));
     try testing.expect(!named.eql(.{ .device = 1, .inode = 5 }));
     try testing.expect(!named.eql(unknown));
-    // The publish check uses the same zero. Two zeros are one unknown file,
-    // not a path that was replaced; a zero next to a real inode was.
+    // Reopening the same destination on FAT or exFAT can yield inode 0 twice.
     try testing.expect(FileIdentity.unchanged(unknown, unknown));
     try testing.expect(FileIdentity.unchanged(named, named));
     try testing.expect(!FileIdentity.unchanged(named, .{ .device = 0, .inode = 6 }));
@@ -2854,7 +3045,15 @@ test "windows reserved device names are recognised with an extension" {
     try testing.expect(!isReservedDeviceName("-"));
 }
 
-test "a hidden file keeps its name as the default output" {
+test "Windows output names with trailing dots or spaces are ambiguous outside the verbatim namespace" {
+    try testing.expect(ambiguousWindowsOutputName("C:\\textures\\image.ktx2."));
+    try testing.expect(ambiguousWindowsOutputName("textures/image.dds "));
+    try testing.expect(!ambiguousWindowsOutputName("C:\\textures\\image.ktx2"));
+    try testing.expect(!ambiguousWindowsOutputName("\\\\?\\C:\\textures\\image.ktx2."));
+    try testing.expect(!ambiguousWindowsOutputName("\\??\\C:\\textures\\image.dds "));
+}
+
+test "the default output extension uses native path rules" {
     // The default is INPUT with its extension replaced. A dot that begins the
     // final component is the name, not an extension: `.photo` already becomes
     // `.photo.dds`, and the same name under a directory must not become
@@ -2871,9 +3070,17 @@ test "a hidden file keeps its name as the default output" {
     const nested_options = try parsedOptions(arena, &nested);
     try testing.expectEqualStrings("dir/.photo.dds", nested_options.output);
 
-    const windows = [_][]const u8{ "bc7enc", "dir\\.photo" };
-    const windows_options = try parsedOptions(arena, &windows);
-    try testing.expectEqualStrings("dir\\.photo.dds", windows_options.output);
+    const backslash = [_][]const u8{ "bc7enc", "dir\\.photo" };
+    const backslash_options = try parsedOptions(arena, &backslash);
+    if (builtin.os.tag == .windows) {
+        try testing.expectEqualStrings("dir\\.photo.dds", backslash_options.output);
+
+        const drive_relative = [_][]const u8{ "bc7enc", "C:.photo" };
+        const drive_options = try parsedOptions(arena, &drive_relative);
+        try testing.expectEqualStrings("C:.photo.dds", drive_options.output);
+    } else {
+        try testing.expectEqualStrings("dir\\.dds", backslash_options.output);
+    }
 
     const ext = [_][]const u8{ "bc7enc", "dir/.photo.png", "--format", "ktx2" };
     const ext_options = try parsedOptions(arena, &ext);
@@ -3078,7 +3285,7 @@ test "encoder options keep the documented edge and the value they name" {
     try testing.expectEqual(rgbcx.BC4_USE_MODE8_FLAG, edges.bc45.mode_flags);
     try testing.expect(edges.bc45.hq);
     try testing.expectEqual(@as(usize, 0), edges.bc45.bc4_channel);
-    try testing.expectEqual(dds.Format.bc1, edges.pixel_format);
+    try testing.expectEqual(texture.Format.bc1, edges.pixel_format);
     try testing.expectEqual(@as(u32, 4), edges.scalar_uber);
     try testing.expectEqual(@as(u32, 64), edges.scalar_max_partitions);
     try testing.expectEqualStrings("a.dds", edges.output);
@@ -3232,6 +3439,28 @@ test "PNG to BC7 to KTX2" {
     try expectBc7Blocks(allocator, img, &params, blocks);
 }
 
+test "KTX2 output verification rejects overlapping levels and trailing data" {
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{
+        .{ .width = 4, .height = 4, .blocks = &block },
+        .{ .width = 2, .height = 2, .blocks = &block },
+    };
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    try ktx2.write(&out.writer, .bc7, 4, 4, false, &levels);
+    try checkContainer(out.written(), .ktx2, .bc7, false, &levels);
+
+    const first_offset = out.written()[ktx2.header_size..][0..8];
+    const second_offset = out.written()[ktx2.header_size + ktx2.level_index_size ..][0..8];
+    const original = second_offset.*;
+    second_offset.* = first_offset.*;
+    try testing.expectError(error.LengthMismatch, checkContainer(out.written(), .ktx2, .bc7, false, &levels));
+    second_offset.* = original;
+
+    try out.writer.writeByte(0);
+    try testing.expectError(error.LengthMismatch, checkContainer(out.written(), .ktx2, .bc7, false, &levels));
+}
+
 test "BC4 and BC5 levels write the matching container formats" {
     const allocator = testing.allocator;
     const decoded = try png.decode(allocator, @embedFile("png/fixtures/rgba8_5x4.png"));
@@ -3245,7 +3474,7 @@ test "BC4 and BC5 levels write the matching container formats" {
 
     var dds_out = std.Io.Writer.Allocating.init(allocator);
     defer dds_out.deinit();
-    const bc4_level = [_]dds.Level{.{ .width = 5, .height = 4, .blocks = bc4 }};
+    const bc4_level = [_]texture.Level{.{ .width = 5, .height = 4, .blocks = bc4 }};
     try dds.write(&dds_out.writer, .bc4, 5, 4, true, &bc4_level);
     try testing.expectEqual(@as(u32, 80), (try dds.parseHeader(dds_out.written())).dxgi_format);
     try testing.expectEqualSlices(u8, bc4, dds_out.written()[dds.data_offset..][0..bc4.len]);
@@ -3261,7 +3490,7 @@ test "BC4 and BC5 levels write the matching container formats" {
     try testing.expectEqual(@as(usize, 32), bc5.len);
     var ktx5 = std.Io.Writer.Allocating.init(allocator);
     defer ktx5.deinit();
-    const bc5_level = [_]dds.Level{.{ .width = 5, .height = 4, .blocks = bc5 }};
+    const bc5_level = [_]ktx2.Level{.{ .width = 5, .height = 4, .blocks = bc5 }};
     try ktx2.write(&ktx5.writer, .bc5, 5, 4, false, &bc5_level);
     try testing.expectEqual(@as(u32, 141), (try ktx2.parseHeader(ktx5.written())).vk_format);
     try expectLevel0Payload(ktx5.written(), bc5);
@@ -3373,14 +3602,114 @@ test "BC1 and BC3 levels write the matching container formats" {
     }
 }
 
+test "an in-place output rewrite holds the lock through rollback" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = "output";
+    const file = try tmp.dir.createFile(io, path, .{ .read = true });
+    defer file.close(io);
+    const other = try tmp.dir.openFile(io, path, .{ .mode = .read_write });
+    defer other.close(io);
+    const supported = other.tryLock(io, .exclusive) catch |err| switch (err) {
+        error.FileLocksUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expect(supported);
+    other.unlock(io);
+
+    const probe = struct {
+        fn write(writer: *std.Io.Writer, contender: std.Io.File) !void {
+            const acquired = try contender.tryLock(testing.io, .exclusive);
+            defer if (acquired) contender.unlock(testing.io);
+            try testing.expect(!acquired);
+            try writer.writeAll("partial output");
+            try writer.flush();
+            return error.Interrupted;
+        }
+    };
+    try file.writePositionalAll(io, "previous output", 0);
+    try testing.expectError(error.Interrupted, rewriteOutput(io, file, path, true, probe.write, .{other}));
+    try testing.expect(try other.tryLock(io, .exclusive));
+    defer other.unlock(io);
+    try testing.expectEqual(@as(u64, 0), (try other.stat(io)).size);
+}
+
+test "an in-place overwrite holds the file lock while writing" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "previous contents", 0);
+    const observer = try tmp.dir.openFile(io, "out", .{ .mode = .read_write });
+    defer observer.close(io);
+    const supported = observer.tryLock(io, .exclusive) catch |err| switch (err) {
+        error.FileLocksUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expect(supported);
+    observer.unlock(io);
+
+    const Probe = struct {
+        fn write(writer: *std.Io.Writer, test_io: std.Io, other: std.Io.File) !void {
+            const acquired = try other.tryLock(test_io, .exclusive);
+            defer if (acquired) other.unlock(test_io);
+            try testing.expect(!acquired);
+            try writer.writeAll("new");
+        }
+    };
+    try rewriteOutput(io, file, "out", true, Probe.write, .{ io, observer });
+
+    try testing.expect(try observer.tryLock(io, .exclusive));
+    observer.unlock(io);
+    var contents: [16]u8 = undefined;
+    const len = try observer.readPositionalAll(io, &contents, 0);
+    try testing.expectEqualStrings("new", contents[0..len]);
+}
+
+test "bounded input reads reject oversized regular files before allocating" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const contents = "data";
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = contents });
+    const file = try tmp.dir.openFile(io, "input", .{});
+    defer file.close(io);
+
+    try testing.expectError(error.StreamTooLong, readBoundedInput(io, testing.failing_allocator, file, contents.len - 1));
+    const bytes = try readBoundedInput(io, testing.allocator, file, contents.len);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(contents, bytes);
+}
+
+fn expectFileContents(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
+    const io = testing.io;
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    try testing.expectEqual(@as(u64, expected.len), (try file.stat(io)).size);
+    const contents = try testing.allocator.alloc(u8, expected.len);
+    defer testing.allocator.free(contents);
+    try testing.expectEqual(expected.len, try file.readPositionalAll(io, contents, 0));
+    try testing.expectEqualSlices(u8, expected, contents);
+}
+
 test "a rejected container does not replace the previous file" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const dest = "out.dds";
+    const Permissions = std.Io.File.Permissions;
+    const private_permissions: Permissions = if (comptime @hasDecl(Permissions, "fromMode"))
+        .fromMode(0o600)
+    else
+        .default_file;
     {
-        const file = try tmp.dir.createFile(io, dest, .{});
+        const file = try tmp.dir.createFile(io, dest, .{ .permissions = private_permissions });
         defer file.close(io);
         try file.writePositionalAll(io, "KEEP", 0);
     }
@@ -3388,34 +3717,39 @@ test "a rejected container does not replace the previous file" {
     const identity = try openFileIdentity(io, existing);
     existing.close(io);
 
-    var block: [16]u8 = @splat(0xAB);
-    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
-    try testing.expectError(error.Truncated, publishRegularFile(io, testing.allocator, tmp.dir, dest, "nope", identity, .dds, .bc7, false, &levels));
+    // The payload fills a readback chunk on its own. The headers make both
+    // containers need a second, partial read.
+    const size = 256;
+    const blocks = try testing.allocator.alloc(u8, texture.levelSize(.bc7, size, size));
+    defer testing.allocator.free(blocks);
+    @memset(blocks, 0xAB);
+    const levels = [_]texture.Level{.{ .width = size, .height = size, .blocks = blocks }};
+    try testing.expectError(error.Truncated, publishRegularFile(io, tmp.dir, dest, "nope", identity, private_permissions, .dds, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, dest, "KEEP");
 
     var staged = std.Io.Writer.Allocating.init(testing.allocator);
     defer staged.deinit();
-    try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
+    try dds.write(&staged.writer, .bc7, size, size, false, &levels);
     var flipped = try testing.allocator.dupe(u8, staged.written());
     defer testing.allocator.free(flipped);
     flipped[flipped.len - 1] ^= 0xFF;
-    try testing.expectError(error.LengthMismatch, publishRegularFile(io, testing.allocator, tmp.dir, dest, flipped, identity, .dds, .bc7, false, &levels));
+    try testing.expectError(error.LengthMismatch, publishRegularFile(io, tmp.dir, dest, flipped, identity, private_permissions, .dds, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, dest, "KEEP");
 
-    var kept: [4]u8 = undefined;
-    {
-        const file = try tmp.dir.openFile(io, dest, .{});
-        defer file.close(io);
-        try testing.expectEqual(@as(usize, 4), try file.readPositionalAll(io, &kept, 0));
-    }
-    try testing.expectEqualStrings("KEEP", &kept);
+    try tmp.dir.rename(dest, tmp.dir, "moved.dds", io);
+    try tmp.dir.createDir(io, dest, .default_dir);
+    try testing.expectError(error.OutputChanged, publishRegularFile(io, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels));
+    try tmp.dir.deleteDir(io, dest);
+    try tmp.dir.rename("moved.dds", tmp.dir, dest, io);
+    try expectFileContents(tmp.dir, dest, "KEEP");
 
-    try publishRegularFile(io, testing.allocator, tmp.dir, dest, staged.written(), identity, .dds, .bc7, false, &levels);
+    try publishRegularFile(io, tmp.dir, dest, staged.written(), identity, private_permissions, .dds, .bc7, false, &levels);
+    try expectFileContents(tmp.dir, dest, staged.written());
     const replaced = try tmp.dir.openFile(io, dest, .{});
     defer replaced.close(io);
-    const got = try testing.allocator.alloc(u8, staged.written().len);
-    defer testing.allocator.free(got);
-    try testing.expectEqual(got.len, try replaced.readPositionalAll(io, got, 0));
-    try testing.expectEqualSlices(u8, staged.written(), got);
-
+    if (comptime @hasDecl(Permissions, "toMode")) {
+        try testing.expectEqual(@as(std.posix.mode_t, 0), (try replaced.stat(io)).permissions.toMode() & 0o077);
+    }
     // The same publish path accepts a KTX2 file the header parser reads back.
     const ktx_dest = "out.ktx2";
     {
@@ -3428,13 +3762,155 @@ test "a rejected container does not replace the previous file" {
     ktx_existing.close(io);
     var ktx_staged = std.Io.Writer.Allocating.init(testing.allocator);
     defer ktx_staged.deinit();
-    try ktx2.write(&ktx_staged.writer, .bc7, 4, 4, false, &levels);
-    try publishRegularFile(io, testing.allocator, tmp.dir, ktx_dest, ktx_staged.written(), ktx_identity, .ktx2, .bc7, false, &levels);
-    const ktx_file = try tmp.dir.openFile(io, ktx_dest, .{});
-    defer ktx_file.close(io);
-    const ktx_got = try testing.allocator.alloc(u8, ktx_staged.written().len);
-    defer testing.allocator.free(ktx_got);
-    try testing.expectEqual(ktx_got.len, try ktx_file.readPositionalAll(io, ktx_got, 0));
-    try testing.expectEqualSlices(u8, ktx_staged.written(), ktx_got);
-    try checkContainer(ktx_got, .ktx2, .bc7, false, &levels);
+    try ktx2.write(&ktx_staged.writer, .bc7, size, size, false, &levels);
+    const ktx_bytes = ktx_staged.written();
+    ktx_bytes[ktx_bytes.len - 1] ^= 0xFF;
+    try testing.expectError(error.LengthMismatch, publishRegularFile(io, tmp.dir, ktx_dest, ktx_bytes, ktx_identity, .default_file, .ktx2, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, ktx_dest, "KEEP");
+    ktx_bytes[ktx_bytes.len - 1] ^= 0xFF;
+    try publishRegularFile(io, tmp.dir, ktx_dest, ktx_staged.written(), ktx_identity, .default_file, .ktx2, .bc7, false, &levels);
+    try expectFileContents(tmp.dir, ktx_dest, ktx_bytes);
+}
+
+test "a container publish preserves a write-only destination mode" {
+    const Permissions = std.Io.File.Permissions;
+    if (comptime !@hasDecl(Permissions, "toMode")) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dest = "out.dds";
+    const mode: std.posix.mode_t = 0o200;
+    const permissions: Permissions = .fromMode(mode);
+    const identity = blk: {
+        const file = try tmp.dir.createFile(io, dest, .{ .permissions = permissions });
+        defer file.close(io);
+        try file.writePositionalAll(io, "KEEP", 0);
+        break :blk try openFileIdentity(io, file);
+    };
+
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
+    var bytes = std.Io.Writer.Allocating.init(testing.allocator);
+    defer bytes.deinit();
+    try dds.write(&bytes.writer, .bc7, 4, 4, false, &levels);
+    try publishRegularFile(io, tmp.dir, dest, bytes.written(), identity, permissions, .dds, .bc7, false, &levels);
+
+    const published = try tmp.dir.openFile(io, dest, .{ .mode = .write_only });
+    defer published.close(io);
+    try testing.expectEqual(mode, (try published.stat(io)).permissions.toMode() & 0o777);
+    try published.setPermissions(io, .fromMode(0o600));
+    try expectFileContents(tmp.dir, dest, bytes.written());
+}
+
+test "a container publish rejects a symlink substituted for the destination" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dest = "out.dds";
+    const original = "original.dds";
+    const identity = blk: {
+        const file = try tmp.dir.createFile(io, dest, .{ .read = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, "KEEP", 0);
+        break :blk try openFileIdentity(io, file);
+    };
+    try tmp.dir.rename(dest, tmp.dir, original, io);
+    try tmp.dir.symLink(io, original, dest, .{});
+
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
+    var staged = std.Io.Writer.Allocating.init(testing.allocator);
+    defer staged.deinit();
+    try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
+    try testing.expectError(error.OutputChanged, publishRegularFile(io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels));
+    try testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, dest, .{ .follow_symlinks = false })).kind);
+    try expectFileContents(tmp.dir, original, "KEEP");
+    try expectFileContents(tmp.dir, dest, "KEEP");
+}
+
+test "a container publish preserves a file created after the destination check" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dest = "out.dds";
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
+    var staged = std.Io.Writer.Allocating.init(testing.allocator);
+    defer staged.deinit();
+    try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
+
+    const Open = struct {
+        fn run(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+            const file = io.vtable.dirOpenFile(userdata, dir, path, options) catch |err| {
+                if (err == error.FileNotFound and options.path_only and std.mem.eql(u8, path, dest)) {
+                    // Simulate a competing creator immediately after the lookup.
+                    dir.writeFile(io, .{ .sub_path = path, .data = "KEEP" }) catch unreachable;
+                }
+                return err;
+            };
+            return file;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Open.run;
+    const racing_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const identity = FileIdentity{ .device = 0, .inode = 1 };
+
+    try testing.expectError(error.OutputChanged, publishRegularFile(racing_io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, dest, "KEEP");
+
+    try tmp.dir.deleteFile(io, dest);
+    try publishRegularFile(io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels);
+    try expectFileContents(tmp.dir, dest, staged.written());
+}
+
+test "a container publish preserves a file created after the absence check" {
+    const InjectCreate = struct {
+        fn create(dir: std.Io.Dir, path: []const u8) error{Unexpected}!void {
+            dir.writeFile(testing.io, .{ .sub_path = path, .data = "concurrent output", .flags = .{ .exclusive = true } }) catch return error.Unexpected;
+        }
+
+        fn rename(_: ?*anyopaque, from: std.Io.Dir, src: []const u8, to: std.Io.Dir, dest: []const u8) std.Io.Dir.RenameError!void {
+            try create(to, dest);
+            return from.rename(src, to, dest, testing.io);
+        }
+
+        fn renamePreserve(_: ?*anyopaque, from: std.Io.Dir, src: []const u8, to: std.Io.Dir, dest: []const u8) std.Io.Dir.RenamePreserveError!void {
+            try create(to, dest);
+            return from.renamePreserve(src, to, dest, testing.io);
+        }
+    };
+
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dest = "out.dds";
+    const identity = blk: {
+        const original = try tmp.dir.createFile(io, dest, .{ .read = true });
+        defer original.close(io);
+        break :blk try openFileIdentity(io, original);
+    };
+    try tmp.dir.deleteFile(io, dest);
+
+    const block: [16]u8 = @splat(0xAB);
+    const levels = [_]dds.Level{.{ .width = 4, .height = 4, .blocks = &block }};
+    var staged = std.Io.Writer.Allocating.init(testing.allocator);
+    defer staged.deinit();
+    try dds.write(&staged.writer, .bc7, 4, 4, false, &levels);
+
+    try publishRegularFile(io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels);
+    try expectFileContents(tmp.dir, dest, staged.written());
+    try tmp.dir.deleteFile(io, dest);
+
+    var vtable = io.vtable.*;
+    vtable.dirRename = InjectCreate.rename;
+    vtable.dirRenamePreserve = InjectCreate.renamePreserve;
+    const race_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    try testing.expectError(error.OutputChanged, publishRegularFile(race_io, tmp.dir, dest, staged.written(), identity, .default_file, .dds, .bc7, false, &levels));
+    try expectFileContents(tmp.dir, dest, "concurrent output");
 }

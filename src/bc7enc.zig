@@ -302,7 +302,6 @@ var initialized: bool = false;
 /// Idempotent and thread-safe; `compressBlock` calls it, so a caller cannot
 /// forget it.
 pub fn init() void {
-    // Reached once per block: the built case must not touch the lock.
     if (@atomicLoad(bool, &initialized, .acquire)) return;
     while (!init_mutex.tryLock()) std.atomic.spinLoopHint();
     defer init_mutex.unlock();
@@ -2661,7 +2660,11 @@ fn handleOpaqueBlock(
 /// texels and returns true when any texel has alpha < 255.
 pub fn compressBlock(block: *[16]u8, pixels: *const [16][4]u8, params: *const Params) bool {
     init();
+    return compressBlockWithTables(block, pixels, params);
+}
 
+// The caller prepares the endpoint tables before encoding.
+fn compressBlockWithTables(block: *[16]u8, pixels: *const [16][4]u8, params: *const Params) bool {
     var quads: [16]ColorQuad = undefined;
     for (0..16) |i| quads[i] = .{ .c = pixels[i] };
 
@@ -2726,11 +2729,11 @@ pub fn compressBlock(block: *[16]u8, pixels: *const [16][4]u8, params: *const Pa
 }
 
 fn compressBlockSlice(block: []u8, pixels: []const [4]u8, params: *const Params) void {
-    // The sixteen texels are already contiguous, and `compressBlock` copies
+    // The sixteen texels are already contiguous, and the encoder copies
     // them into its cell before it writes the caller's block.
     const px: *const [16][4]u8 = @ptrCast(pixels.ptr);
     const out: *[16]u8 = @ptrCast(block.ptr);
-    _ = compressBlock(out, px, params);
+    _ = compressBlockWithTables(out, px, params);
 }
 
 fn validate(blocks: []const u8, pixels: []const [4]u8) !void {
@@ -3338,6 +3341,28 @@ test "a short last band matches one thread when the destination starts as noise"
         try testing.expectEqual(workerCount(case.threads, case.nblocks, cpu) > 1, case.nblocks > 1);
         try compressBlocksThreaded(testing.allocator, many[0 .. case.nblocks * 16], pixels[0 .. case.nblocks * 16], &params, case.threads);
         try testing.expectEqualSlices(u8, one[0 .. case.nblocks * 16], many[0 .. case.nblocks * 16]);
+    }
+}
+
+test "scalar BC7 worker bands match one thread without falling back" {
+    const raw = @embedFile("bc7e/fixtures/mixed_128x64.rgba");
+    var pixels: [17 * 16][4]u8 = undefined;
+    const bytes = std.mem.sliceAsBytes(&pixels);
+    @memcpy(bytes, raw[0..bytes.len]);
+    const params = Params.initLinear();
+
+    for ([_]usize{ 17, 3 }) |count| {
+        const len = count * 16;
+        var one: [17 * 16]u8 = @splat(0x5A);
+        var many: [17 * 16]u8 = @splat(0xA5);
+        const texels = pixels[0..len];
+        try compressBlocks(one[0..len], texels, &params);
+
+        // The single-thread fallback allocates nothing. Requiring the worker
+        // allocation proves this request reaches the banded path.
+        try testing.expectError(error.OutOfMemory, compressBlocksThreaded(std.mem.Allocator.failing, many[0..len], texels, &params, 8));
+        try compressBlocksThreaded(testing.allocator, many[0..len], texels, &params, 8);
+        try testing.expectEqualSlices(u8, one[0..len], many[0..len]);
     }
 }
 

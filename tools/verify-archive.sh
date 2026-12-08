@@ -24,10 +24,25 @@ case "$target" in
 esac
 
 cd "$dir"
+if ! IFS= read -r checksum <"$archive.sha256"; then
+    echo "verify-archive: cannot read the checksum from $archive.sha256" >&2
+    exit 1
+fi
+digest=${checksum%% *}
+case "$checksum" in
+"$digest  $archive" | "$digest *$archive") ;;
+*) echo "verify-archive: $archive.sha256 does not name $archive" >&2; exit 1 ;;
+esac
+# Hash the archive we will extract. A checksum file passed to -c can name
+# another file, leaving this archive unchecked.
 if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c "$archive.sha256"
+    actual=$(sha256sum -b "$archive")
 else
-    shasum -a 256 -c "$archive.sha256"
+    actual=$(shasum -a 256 -b "$archive")
+fi
+if [ "$(printf '%s' "$digest" | tr 'A-F' 'a-f')" != "${actual%% *}" ]; then
+    echo "verify-archive: $archive does not match $archive.sha256" >&2
+    exit 1
 fi
 
 work=$(mktemp -d)
@@ -60,12 +75,22 @@ cp "$root/src/bc7e/fixtures/mixed_128x64.png" "$work/in.png"
 cd "$work"
 bin="bc7enc-$target/$exe"
 
-reported=$(WINEDEBUG=-all ${RUNNER:-} "$bin" --version | tr -d '\r')
+reported=$(WINEDEBUG=-all ${RUNNER:-} "$bin" --version) || {
+    status=$?
+    echo "verify-archive: cannot read the version from $bin in $archive" >&2
+    exit "$status"
+}
+reported=$(printf '%s' "$reported" | tr -d '\r')
 [ "$reported" = "$version" ] || { echo "verify-archive: $target reports '$reported', expected $version" >&2; exit 1; }
 
 WINEDEBUG=-all ${RUNNER:-} "$bin" in.png -o out.dds >/dev/null
 # A DX10 DDS is a 148-byte header and then the blocks.
-tail -c +149 out.dds | cmp - "$root/src/bc7e/fixtures/mixed_128x64_p6_linear.bc7" || {
+tail -c +149 out.dds >out.blocks || {
+    status=$?
+    echo "verify-archive: cannot read the DDS payload written by $target" >&2
+    exit "$status"
+}
+cmp out.blocks "$root/src/bc7e/fixtures/mixed_128x64_p6_linear.bc7" || {
     echo "verify-archive: $target wrote blocks that differ from the reference fixture" >&2
     exit 1
 }

@@ -15,7 +15,6 @@ const decode = @import("decode.zig");
 
 pub const Rgba = [4]u8;
 
-const MAX_BLOCK_PIXELS: u32 = 12 * 12;
 const MAX_BLOCK_SIZE_IN_BYTES: u32 = 256;
 const MIN_MATCH_LEN: u32 = 3;
 const LITERAL_BITS: f32 = 13.0;
@@ -243,8 +242,7 @@ fn i32Window(v: u32) ?i32 {
 /// most the pass can address. Upstream casts with a plain `int`, which is
 /// implementation-defined past `INT_MAX`; the port refuses such a payload
 /// instead of trapping on the cast in a checked build.
-fn blockCountFits(byte_len: usize, block_bytes: usize) bool {
-    _ = block_bytes;
+fn payloadFitsWindow(byte_len: usize) bool {
     return byte_len <= std.math.maxInt(i32);
 }
 
@@ -384,7 +382,9 @@ pub fn reduceEntropy(
     user_data: ?*anyopaque,
     block_mse_scales: ?[]const f32,
 ) bool {
-    if (total_block_stride_in_bytes == 0 or block_size_to_optimize_in_bytes == 0) return false;
+    if (block_size_to_optimize_in_bytes < MIN_MATCH_LEN or
+        block_size_to_optimize_in_bytes > MAX_BLOCK_SIZE_IN_BYTES) return false;
+    if (total_block_stride_in_bytes < block_size_to_optimize_in_bytes) return false;
     // `block_index` runs up to `num_blocks - 1` and is cast to the `int`
     // upstream uses for the lookback window. `INT_MAX` is the last index that
     // fits; a larger count is refused rather than trapping on the cast.
@@ -394,7 +394,6 @@ pub fn reduceEntropy(
     if (!std.math.isFinite(params.max_allowed_rms_increase_ratio) or params.max_allowed_rms_increase_ratio <= 0) return false;
     if (!std.math.isFinite(params.max_smooth_block_std_dev) or params.max_smooth_block_std_dev < 0) return false;
     if (!std.math.isFinite(params.smooth_block_max_mse_scale) or params.smooth_block_max_mse_scale < 0) return false;
-    if (total_block_stride_in_bytes < block_size_to_optimize_in_bytes) return false;
     if (num_comps < 1 or num_comps > 4) return false;
 
     var i: u32 = num_comps;
@@ -411,12 +410,9 @@ pub fn reduceEntropy(
     if (total_color_weight == 0) return false;
     const one_over_total_color_weight: f32 = 1.0 / @as(f32, @floatFromInt(total_color_weight));
 
-    if (block_size_to_optimize_in_bytes < MIN_MATCH_LEN or
-        block_size_to_optimize_in_bytes > MAX_BLOCK_SIZE_IN_BYTES) return false;
-
     // The callback interface is fixed at 4x4 RGBA, so accept no more.
     const total_block_pixels_wide: u64 = @as(u64, block_width) * @as(u64, block_height);
-    if (total_block_pixels_wide == 0 or total_block_pixels_wide > MAX_BLOCK_PIXELS or total_block_pixels_wide > 16) return false;
+    if (total_block_pixels_wide == 0 or total_block_pixels_wide > 16) return false;
     const total_block_pixels: u32 = @intCast(total_block_pixels_wide);
     // The same quotient for every block and trial: the weight sum and the
     // pixel count do not change inside the pass.
@@ -435,9 +431,8 @@ pub fn reduceEntropy(
     const block_size: usize = block_size_to_optimize_in_bytes;
     const stride: usize = total_block_stride_in_bytes;
 
-    const total_blocks_to_check_wide: u32 = @max(1, params.lookback_window_size / total_block_stride_in_bytes);
-    if (total_blocks_to_check_wide > std.math.maxInt(i32)) return false;
-    const total_blocks_to_check: i32 = @intCast(total_blocks_to_check_wide);
+    // The stride is at least three bytes, so the quotient fits in i32.
+    const total_blocks_to_check: i32 = @intCast(@max(1, params.lookback_window_size / total_block_stride_in_bytes));
 
     var len_hist: [MAX_BLOCK_SIZE_IN_BYTES + 1]u32 = @splat(0);
     var second_len_hist: [MAX_BLOCK_SIZE_IN_BYTES + 1]u32 = @splat(0);
@@ -474,9 +469,18 @@ pub fn reduceEntropy(
 
         const max_std_dev = computeBlockMaxStdDev(p_pixels.ptr, block_width, block_height, num_comps);
 
-        var yl = clampf(max_std_dev / params.max_smooth_block_std_dev, 0.0, 1.0);
-        yl = yl * yl;
-        var smooth_block_mse_scale = lerp(params.smooth_block_max_mse_scale, 1.0, yl);
+        // At zero threshold, use the normalized deviation's limit from above.
+        const yl: f32 = if (params.max_smooth_block_std_dev > 0.0)
+            clampf(max_std_dev / params.max_smooth_block_std_dev, 0.0, 1.0)
+        else if (max_std_dev == 0.0)
+            0.0
+        else
+            1.0;
+        // A large smooth scale can round away the 1.0 endpoint in the lerp.
+        var smooth_block_mse_scale = if (yl == 1.0)
+            1.0
+        else
+            lerp(params.smooth_block_max_mse_scale, 1.0, yl * yl);
 
         if (block_mse_scales) |scales| {
             if (scales[block_index] > 0.0) {
@@ -493,13 +497,11 @@ pub fn reduceEntropy(
         const last_block_to_check = @as(i32, @intCast(block_index)) - 1;
 
         var best_block: [MAX_BLOCK_SIZE_IN_BYTES]u8 = undefined;
-        @memcpy(best_block[0..block_size], p_orig_block);
 
         var best_t = cur_t;
         var best_match_len: u32 = 0;
         var best_match_src_window_ofs: u32 = 0;
         var best_match_dst_window_ofs: u32 = 0;
-        var best_match_src_block_ofs: u32 = 0;
         var best_match_dst_block_ofs: u32 = 0;
         var best_match_bits: f32 = 0.0;
 
@@ -576,7 +578,6 @@ pub fn reduceEntropy(
                                     best_match_len = len;
                                     best_match_src_window_ofs = src_match_window_ofs;
                                     best_match_dst_window_ofs = dst_match_window_ofs;
-                                    best_match_src_block_ofs = src_ofs;
                                     best_match_dst_block_ofs = dst_ofs;
                                     best_match_bits = trial_match_bits;
                                 }
@@ -644,7 +645,6 @@ pub fn reduceEntropy(
                                 best_match_len = len;
                                 best_match_src_window_ofs = src_match_window_ofs;
                                 best_match_dst_window_ofs = dst_match_window_ofs;
-                                best_match_src_block_ofs = ofs;
                                 best_match_dst_block_ofs = ofs;
                                 best_match_bits = trial_match_bits_to_use;
                             }
@@ -658,7 +658,6 @@ pub fn reduceEntropy(
             var best_second_match_len: u32 = 0;
             var best_second_match_src_window_ofs: u32 = 0;
             var best_second_match_dst_window_ofs: u32 = 0;
-            var best_second_match_src_block_ofs: u32 = 0;
             var best_second_match_dst_block_ofs: u32 = 0;
 
             if (params.try_two_matches and best_match_len <= block_size_to_optimize_in_bytes - 3) {
@@ -719,7 +718,6 @@ pub fn reduceEntropy(
                                     best_second_match_len = len;
                                     best_second_match_src_window_ofs = src_match_window_ofs;
                                     best_second_match_dst_window_ofs = dst_match_window_ofs;
-                                    best_second_match_src_block_ofs = ofs;
                                     best_second_match_dst_block_ofs = ofs;
                                 }
                             }
@@ -761,8 +759,10 @@ pub fn reduceEntropy(
     }
 
     if (params.debug_output) {
+        // An empty pass has zero events and reports zero for both rates.
+        const block_count: f32 = @floatFromInt(@max(num_blocks, 1));
         std.debug.print("Total smooth blocks: {d:.2}%\n", .{
-            @as(f32, @floatFromInt(total_smooth_blocks)) * 100.0 / @as(f32, @floatFromInt(num_blocks)),
+            @as(f32, @floatFromInt(total_smooth_blocks)) * 100.0 / block_count,
         });
 
         std.debug.print("Match length histogram:\n", .{});
@@ -773,7 +773,7 @@ pub fn reduceEntropy(
 
         std.debug.print("Total second matches: {d} {d:.2}%\n", .{
             total_second_matches,
-            @as(f32, @floatFromInt(total_second_matches)) * 100.0 / @as(f32, @floatFromInt(num_blocks)),
+            @as(f32, @floatFromInt(total_second_matches)) * 100.0 / block_count,
         });
         std.debug.print("Secod match length histogram:\n", .{});
         hist_i = MIN_MATCH_LEN;
@@ -818,6 +818,15 @@ pub fn computeBlockMseScales(
     // the dimensions times 16 overflow `usize`.
     if (total_blocks > block_pixels.len / 16) return error.LengthMismatch;
 
+    // Allocate the result first so freeing scratch leaves just the result
+    // in a stack allocator. The grid bound lets the indices use u32, with
+    // the same alignment as the scales even for an odd block count.
+    const scales = try allocator.alloc(f32, total_blocks);
+    errdefer allocator.free(scales);
+    const filled = try allocator.alloc(u32, total_blocks);
+    defer allocator.free(filled);
+    const stack = try allocator.alloc(u32, total_blocks);
+    defer allocator.free(stack);
     const mask = try allocator.alloc(u8, total_blocks);
     defer allocator.free(mask);
     const orig = try allocator.alloc(u8, total_blocks);
@@ -892,11 +901,6 @@ pub fn computeBlockMseScales(
 
     @memcpy(orig, mask);
 
-    const filled = try allocator.alloc(usize, total_blocks);
-    defer allocator.free(filled);
-    const stack = try allocator.alloc(usize, total_blocks);
-    defer allocator.free(stack);
-
     for (0..blocks_y) |by| {
         for (0..blocks_x) |bx| {
             const seed = by * blocks_x + bx;
@@ -910,7 +914,6 @@ pub fn computeBlockMseScales(
         }
     }
 
-    const scales = try allocator.alloc(f32, total_blocks);
     for (scales, orig) |*scale, m| {
         scale.* = if (m == 0) ultrasmooth_block_mse_scale else -1.0;
     }
@@ -941,8 +944,8 @@ fn floodFill(
     blocks_y: usize,
     seed_x: usize,
     seed_y: usize,
-    filled: []usize,
-    stack: []usize,
+    filled: []u32,
+    stack: []u32,
 ) u32 {
     const seed = seed_y * blocks_x + seed_x;
     if (mask[seed] != 0) return 0;
@@ -951,9 +954,9 @@ fn floodFill(
     var stack_len: usize = 0;
 
     mask[seed] = 255;
-    filled[count] = seed;
+    filled[count] = @intCast(seed);
     count += 1;
-    stack[0] = seed;
+    stack[0] = @intCast(seed);
     stack_len = 1;
 
     while (stack_len > 0) {
@@ -976,17 +979,18 @@ fn floodFill(
 
 fn visitMaskCell(
     mask: []u8,
-    filled: []usize,
-    stack: []usize,
+    filled: []u32,
+    stack: []u32,
     stack_len: *usize,
     count: *usize,
     index: usize,
 ) void {
     if (mask[index] != 0) return;
     mask[index] = 255;
-    filled[count.*] = index;
+    const index_u32: u32 = @intCast(index);
+    filled[count.*] = index_u32;
     count.* += 1;
-    stack[stack_len.*] = index;
+    stack[stack_len.*] = index_u32;
     stack_len.* += 1;
 }
 
@@ -1108,10 +1112,10 @@ const ChunkTemps = struct {
     green: ?[]Rgba = null,
 
     fn deinit(self: ChunkTemps, allocator: std.mem.Allocator) void {
-        if (self.scales) |s| allocator.free(s);
-        if (self.alpha) |s| allocator.free(s);
-        if (self.red) |s| allocator.free(s);
         if (self.green) |s| allocator.free(s);
+        if (self.red) |s| allocator.free(s);
+        if (self.alpha) |s| allocator.free(s);
+        if (self.scales) |s| allocator.free(s);
     }
 };
 
@@ -1139,7 +1143,7 @@ fn applyRange(
     // The pass indexes blocks and window offsets as `int`, as upstream does;
     // a payload past that range cannot be addressed, so it is refused rather
     // than trapping on the cast in a checked build.
-    if (!blockCountFits(blocks.len, block_bytes)) return error.TooManyBlocks;
+    if (!payloadFitsWindow(blocks.len)) return error.TooManyBlocks;
     const num_blocks: u32 = @intCast(blocks.len / block_bytes);
     // Checked in 64 bits: the product of two large dimensions must compare
     // unequal instead of trapping.
@@ -1317,14 +1321,14 @@ fn levelSettingsAccepted(settings: Settings) bool {
 /// Runs the post-process over one level's blocks, mirroring
 /// rdo_bc_encoder.cpp's postprocess_rdo() call shapes. `blocks` is the whole
 /// block payload, `block_pixels` the padded block-major source. Mutates
-/// `blocks` in place; returns the number of blocks written.
+/// `blocks` in place and counts each write from each component pass.
 ///
 /// With `settings.multithreading` set and at least `min_multithreading_blocks`
-/// blocks, the level is split into `settings.threads` ranges, as upstream's
-/// OpenMP loop does: each worker gets `total / threads` consecutive blocks and
-/// the last gets the remainder. The split changes the bytes — every worker
-/// starts with an empty match history — which is upstream's behaviour too, so
-/// a byte comparison pins the thread count on both sides.
+/// blocks, a request of zero uses the CPU count and the worker count is
+/// clamped to 1 through 128. With more than one worker, each range gets
+/// `total / workers` consecutive blocks and the last also gets the remainder.
+/// Each range starts with an empty match history, so pin the worker count on
+/// both sides of a byte comparison.
 pub fn applyLevel(
     allocator: std.mem.Allocator,
     blocks: []u8,
@@ -1335,12 +1339,13 @@ pub fn applyLevel(
     settings: Settings,
     bc1: Bc1Settings,
 ) !u32 {
+    if (blocks_x == 0 or blocks_y == 0) return error.LengthMismatch;
     const block_bytes: usize = switch (format) {
         .bc1, .bc4 => 8,
         .bc3, .bc5, .bc7 => 16,
     };
     if (blocks.len % block_bytes != 0) return error.LengthMismatch;
-    if (!blockCountFits(blocks.len, block_bytes)) return error.TooManyBlocks;
+    if (!payloadFitsWindow(blocks.len)) return error.TooManyBlocks;
     const num_blocks: u32 = @intCast(blocks.len / block_bytes);
     if (@as(u64, blocks_x) * @as(u64, blocks_y) != num_blocks) return error.LengthMismatch;
     if (block_pixels.len < @as(usize, num_blocks) * 16) return error.LengthMismatch;
@@ -1363,12 +1368,16 @@ pub fn applyLevel(
             try std.Thread.getCpuCount()
         else
             1;
-        const requested = workerCount(settings.threads, cpus);
-        break :blk if (requested > 1) requested else 1;
+        break :blk workerCount(settings.threads, cpus);
     };
     if (threads == 1) {
         return applyRange(allocator, blocks, block_pixels, blocks_x, blocks_y, format, settings, bc1, null);
     }
+
+    // Allocate the handles before the scratch arrays so a stack allocator
+    // can reclaim the arrays and handles without padding between them.
+    const workers = try allocator.alloc(std.Thread, threads - 1);
+    defer allocator.free(workers);
 
     // Upstream computes the scales and the per-channel texels once for the
     // whole image and slices them per worker; so does this.
@@ -1466,26 +1475,20 @@ pub fn applyLevel(
     };
 
     // Upstream's split: `total / threads` per worker, the remainder to the last.
-    const workers = try allocator.alloc(std.Thread, threads - 1);
-    defer allocator.free(workers);
     var spawned: usize = 0;
     // Cleared once the normal join has run: `Thread.join` consumes the handle,
     // and a return after it must not join again.
     errdefer for (workers[0..spawned]) |t| t.join();
 
-    var p: usize = 0;
+    // The threading threshold exceeds the worker cap, so each range is nonempty.
+    const count: u32 = num_blocks / @as(u32, @intCast(threads));
     var first: u32 = 0;
-    while (p + 1 < threads) : (p += 1) {
-        const count: u32 = num_blocks / @as(u32, @intCast(threads));
-        if (count != 0) {
-            workers[spawned] = try std.Thread.spawn(.{}, Job.run, .{ &job, p, first, count });
-            spawned += 1;
-        }
+    while (spawned < workers.len) : (spawned += 1) {
+        workers[spawned] = try std.Thread.spawn(.{}, Job.run, .{ &job, spawned, first, count });
         first += count;
     }
-    const tail: u32 = num_blocks - first;
-    if (tail != 0) Job.run(&job, threads - 1, first, tail);
-    for (workers[0..spawned]) |t| t.join();
+    Job.run(&job, threads - 1, first, num_blocks - first);
+    for (workers) |t| t.join();
     spawned = 0;
 
     var total: u32 = 0;
@@ -1819,6 +1822,23 @@ test "a bad lambda is refused before a threaded level starts" {
 
 const testing = std.testing;
 
+test "a zero smoothness threshold keeps exact matches for flat blocks" {
+    const exact = [8]u8{ 40, 40, 0, 0, 0, 0, 0, 0 };
+    const approximate = [8]u8{ 41, 41, 0, 0, 0, 0, 0, 0 };
+    const expected = exact ++ exact;
+    const pixels: [32]Rgba = @splat(.{ 40, 0, 0, 255 });
+
+    for ([_]f32{ 0.000125, 0.0, -0.0 }) |threshold| {
+        var blocks = exact ++ approximate;
+        const modified = try applyLevel(testing.allocator, &blocks, &pixels, 2, 1, .bc4, .{
+            .lambda = 1.0,
+            .max_smooth_block_std_dev = threshold,
+        }, .{});
+        try testing.expectEqual(@as(u32, 1), modified);
+        try testing.expectEqualSlices(u8, &expected, &blocks);
+    }
+}
+
 test "the scale helper rejects an impossible grid without overflowing" {
     const empty: []const Rgba = &.{};
     const max = std.math.maxInt(u32);
@@ -2034,31 +2054,146 @@ test "ERT matches upstream with the non-default settings" {
     try testing.expectEqualSlices(u8, bc1_expected, bc1_blocks);
 }
 
-fn unpackNone(_: [*]const u8, _: *[16]Rgba, _: u32, _: ?*anyopaque) bool {
-    return true;
+test "ERT scores flat blocks with a zero smoothness threshold" {
+    const base = [2][8]u8{
+        .{ 10, 20, 0, 0, 0, 0, 0, 0 },
+        .{ 11, 20, 0, 0, 0, 0, 0, 0 },
+    };
+    const pixels: [32]Rgba = @splat(.{ 10, 0, 0, 255 });
+
+    for ([_]f32{ 0.0, 18.0 }) |threshold| {
+        var blocks = base;
+        const settings = Settings{ .lambda = 1.0, .max_smooth_block_std_dev = threshold };
+        const modified = try applyLevel(std.testing.allocator, std.mem.asBytes(&blocks), &pixels, 2, 1, .bc4, settings, .{});
+        try std.testing.expectEqual(@as(u32, 1), modified);
+        try std.testing.expectEqualSlices(u8, &base[0], &blocks[1]);
+    }
+}
+
+test "ERT keeps the distortion cost for varying blocks at a large smooth scale" {
+    const base = [2][8]u8{
+        .{ 105, 105, 0, 0, 0, 0, 0, 0 },
+        .{ 100, 100, 0, 0, 0, 0, 0, 0 },
+    };
+    var blocks = base;
+    var pixels: [32]Rgba = @splat(.{ 105, 0, 0, 255 });
+    for (pixels[16..], 0..) |*pixel, i| pixel[0] = if (i % 2 == 0) 99 else 101;
+
+    const settings = Settings{
+        .lambda = 0.1,
+        .smooth_scale = 33_554_432,
+        .custom_smooth_scale = true,
+        .max_smooth_block_std_dev = 0.5,
+    };
+    _ = try applyLevel(testing.allocator, std.mem.asBytes(&blocks), &pixels, 2, 1, .bc4, settings, .{});
+    var values: [16]u8 = undefined;
+    decode.decodeBc4Values(&blocks[1], &values);
+    try testing.expectEqual(@as([16]u8, @splat(100)), values);
+}
+
+test "rough BC4 blocks keep their distortion cost at a large smooth scale" {
+    const base = [2][8]u8{
+        .{ 100, 100, 0, 0, 0, 0, 0, 0 },
+        .{ 101, 101, 0, 0, 0, 0, 0, 0 },
+    };
+    var pixels: [32]Rgba = @splat(.{ 100, 0, 0, 255 });
+    for (pixels[16..], 0..) |*pixel, i| {
+        pixel[0] = if (i % 2 == 0) 90 else 112;
+    }
+    for ([_]f32{ 1.0, 33_554_432.0 }) |scale| {
+        var blocks = base;
+        const settings = Settings{
+            .lambda = 0.001,
+            .max_smooth_block_std_dev = 10,
+            .smooth_scale = scale,
+            .custom_smooth_scale = true,
+        };
+        const modified = try applyLevel(testing.allocator, std.mem.asBytes(&blocks), &pixels, 2, 1, .bc4, settings, .{});
+        try testing.expectEqual(@as(u32, 1), modified);
+        // The second endpoint can match without changing the decoded texels.
+        const expected = [2][8]u8{ base[0], .{ 101, 100, 0, 0, 0, 0, 0, 0 } };
+        try testing.expectEqual(expected, blocks);
+    }
 }
 
 test "invalid arguments are rejected before any work" {
-    var blocks: [64]u8 = @splat(0x5A);
-    var pixels: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
-    var modified: u32 = 9;
-    const defaults = Params{};
+    const Probe = struct {
+        fn unpack(block: [*]const u8, pixels: *[16]Rgba, index: u32, context: ?*anyopaque) bool {
+            const calls: *usize = @ptrCast(@alignCast(context.?));
+            calls.* += 1;
+            return unpackBc7(block, pixels, index, null);
+        }
+    };
+    const original = [1]u8{0x40} ++ @as([15]u8, @splat(0x5A));
+    const pixels: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
+    const scales = [_]f32{1};
+    const cases = [_]struct {
+        accepted: bool = false,
+        stride: u32 = 16,
+        width: u32 = 4,
+        height: u32 = 4,
+        block_len: usize = original.len,
+        pixel_count: usize = pixels.len,
+        scale_count: usize = scales.len,
+    }{
+        .{ .accepted = true },
+        .{ .stride = 0 },
+        .{ .stride = 15 },
+        .{ .width = 0 },
+        .{ .height = 0 },
+        .{ .width = 1 << 20, .height = 1 << 20 },
+        .{ .block_len = original.len - 1 },
+        .{ .pixel_count = pixels.len - 1 },
+        .{ .scale_count = scales.len - 1 },
+    };
+    for (cases) |case| {
+        var blocks = original;
+        var modified: u32 = 9;
+        var calls: usize = 0;
+        errdefer std.debug.print("ERT validation case: {any}\n", .{case});
+        try testing.expectEqual(case.accepted, reduceEntropy(
+            blocks[0..case.block_len],
+            1,
+            case.stride,
+            16,
+            case.width,
+            case.height,
+            4,
+            pixels[0..case.pixel_count],
+            .{},
+            &modified,
+            Probe.unpack,
+            &calls,
+            scales[0..case.scale_count],
+        ));
+        try testing.expectEqual(@as(usize, @intFromBool(case.accepted)), calls);
+        try testing.expectEqualSlices(u8, &original, &blocks);
+        try testing.expectEqual(@as(u32, 9), modified);
+    }
+}
 
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 0, 16, 4, 4, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 0, 4, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 4, 0, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 1 << 20, 1 << 20, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(&blocks, 1, 1, 16, 4, 4, 4, &pixels, .{ .lookback_window_size = std.math.maxInt(u32) }, &modified, unpackNone, null, null));
-    try std.testing.expect(!reduceEntropy(blocks[0..8], 1, 16, 16, 4, 4, 4, &pixels, defaults, &modified, unpackNone, null, null));
-    // A false return that first rewrote a block, or cleared the caller's
-    // count, has already done the work the refusal is supposed to skip.
-    try std.testing.expectEqual(@as(u8, 0x5A), blocks[0]);
-    try std.testing.expectEqual(@as(u8, 0x5A), blocks[blocks.len - 1]);
-    try std.testing.expectEqual(@as(u32, 9), modified);
+test "zero smoothness threshold still scores flat blocks" {
+    const previous = [8]u8{ 100, 100, 0, 0, 0, 0, 0, 0 };
+    const current = [8]u8{ 101, 101, 0, 0, 0, 0, 0, 0 };
+    var pixels: [32]Rgba = undefined;
+    @memset(pixels[0..16], .{ 100, 0, 0, 255 });
+    @memset(pixels[16..32], .{ 101, 0, 0, 255 });
+
+    var positive_threshold = previous ++ current;
+    var settings = Settings{ .lambda = 1, .max_smooth_block_std_dev = 0.000125 };
+    const scored = try applyLevel(testing.allocator, &positive_threshold, &pixels, 2, 1, .bc4, settings, .{});
+    try testing.expectEqual(@as(u32, 1), scored);
+
+    var zero_threshold = previous ++ current;
+    settings.max_smooth_block_std_dev = 0;
+    const scored_at_zero = try applyLevel(testing.allocator, &zero_threshold, &pixels, 2, 1, .bc4, settings, .{});
+    try testing.expectEqual(scored, scored_at_zero);
+    try testing.expectEqualSlices(u8, &positive_threshold, &zero_threshold);
 }
 
 test "colour weights wrap like upstream's uint32 sum" {
-    var blocks: [16]u8 = @splat(0);
+    const original = [1]u8{0x40} ++ @as([15]u8, @splat(0));
+    var blocks = original;
     var pixels: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
     var modified: u32 = 0;
     const max = std.math.maxInt(u32);
@@ -2071,14 +2206,14 @@ test "colour weights wrap like upstream's uint32 sum" {
         .{ 0, 0, 0, 0 },
     };
     for (rejected) |weights| {
-        @memset(&blocks, 0);
+        blocks = original;
         modified = 7;
         const params = Params{ .color_weights = weights };
-        try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 4, 4, 4, &pixels, params, &modified, unpackNone, null, null));
+        try std.testing.expect(!reduceEntropy(&blocks, 1, 16, 16, 4, 4, 4, &pixels, params, &modified, unpackBc7, null, null));
         // A wrapped total is refused before the pass, the same as a zero
         // dimension: a false return that already rewrote a block or cleared
         // the caller's count has done the work the refusal skips.
-        try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &blocks);
+        try std.testing.expectEqualSlices(u8, &original, &blocks);
         try std.testing.expectEqual(@as(u32, 7), modified);
     }
 
@@ -2089,7 +2224,7 @@ test "colour weights wrap like upstream's uint32 sum" {
     };
     for (accepted) |weights| {
         const params = Params{ .color_weights = weights };
-        try std.testing.expect(reduceEntropy(&blocks, 1, 16, 16, 4, 4, 4, &pixels, params, &modified, unpackNone, null, null));
+        try std.testing.expect(reduceEntropy(&blocks, 1, 16, 16, 4, 4, 4, &pixels, params, &modified, unpackBc7, null, null));
     }
 }
 
@@ -2127,13 +2262,12 @@ test "a block payload past the pass's int range is refused, not trapped" {
     // byte length is the bound: 2^31-1 bytes is the most it can name. Building
     // one would need 2 GiB, so the bound is checked through the predicate the
     // guard uses.
-    try std.testing.expect(blockCountFits(std.math.maxInt(i32), 16));
-    try std.testing.expect(blockCountFits(std.math.maxInt(i32), 8));
-    try std.testing.expect(!blockCountFits(@as(usize, std.math.maxInt(i32)) + 1, 16));
+    try std.testing.expect(payloadFitsWindow(std.math.maxInt(i32)));
+    try std.testing.expect(!payloadFitsWindow(@as(usize, std.math.maxInt(i32)) + 1));
     // One 16-byte block past the largest multiple of 16 that fits in a signed
     // 32-bit byte offset: 2^31 bytes, which is 2^27 blocks. The block count
     // itself would fit in `u32`; the byte length is what the pass refuses.
-    try std.testing.expect(!blockCountFits(@as(usize, std.math.maxInt(i32) / 16) * 16 + 16, 16));
+    try std.testing.expect(!payloadFitsWindow(@as(usize, std.math.maxInt(i32) / 16) * 16 + 16));
 }
 
 test "the BC1 scoring defaults accept punch-through blocks" {
@@ -2279,9 +2413,39 @@ test "a block grid whose product overflows u32 is rejected, not trapped" {
     try testing.expectError(error.LengthMismatch, applyLevel(testing.allocator, &blocks, &pixels, 65536, 65536, .bc7, .{}, .{}));
 }
 
+test "an RDO level rejects a zero-sized block grid in every format" {
+    for ([_]Format{ .bc1, .bc3, .bc4, .bc5, .bc7 }) |format| {
+        try testing.expectError(error.LengthMismatch, applyLevel(testing.allocator, &.{}, &.{}, 0, 1, format, .{}, .{}));
+        try testing.expectError(error.LengthMismatch, applyLevel(testing.allocator, &.{}, &.{}, 1, 0, format, .{}, .{}));
+    }
+}
+
+test "threaded BC5 RDO releases channel scratch after each call" {
+    const blocks_x = 64;
+    const blocks_y = 64;
+    const count = blocks_x * blocks_y;
+    const threads = 3;
+    const pixels = try testing.allocator.alloc(Rgba, count * 16);
+    defer testing.allocator.free(pixels);
+    @memset(pixels, .{ 0, 0, 0, 255 });
+
+    var blocks: [count * 16]u8 = @splat(0);
+    const capacity = 2 * count * 16 * @sizeOf(Rgba) + threads * @sizeOf(u32) + (threads - 1) * @sizeOf(std.Thread);
+    const alignment: std.mem.Alignment = comptime .fromByteUnits(@max(@alignOf(u32), @alignOf(std.Thread)));
+    const scratch = try testing.allocator.alignedAlloc(u8, alignment, capacity);
+    defer testing.allocator.free(scratch);
+    var fixed = std.heap.FixedBufferAllocator.init(scratch);
+
+    const settings = Settings{ .lambda = 1, .threads = threads, .skip_zero_mse_blocks = true };
+    for (0..2) |_| {
+        _ = try applyLevel(fixed.allocator(), &blocks, pixels, blocks_x, blocks_y, .bc5, settings, .{});
+    }
+    try testing.expectEqual(@as(usize, 0), fixed.end_index);
+}
+
 test "a later allocation failure frees the threaded pass buffers once" {
-    // Scales and channel buffers are owned by the pass before the worker
-    // scratch is allocated. Failing one of those later allocations must free
+    // Scales and channel buffers are owned by the pass before the modified
+    // counts are allocated. Failing one of the later allocations must free
     // each buffer once; an errdefer left armed after the hand-off frees it
     // twice, which the testing allocator reports.
     const blocks_x: u32 = 64;
@@ -2295,10 +2459,9 @@ test "a later allocation failure frees the threaded pass buffers once" {
     @memset(pixels, .{ 0, 0, 0, 255 });
 
     const settings = Settings{ .lambda = 1, .threads = 4 };
-    // `computeBlockMseScales` allocates 38 times (the returned slice is the
-    // last). The allocations after that are the ones the pass keeps, then the
-    // worker scratch. Stop before an index the call can satisfy: that would
-    // run the pass.
+    // The worker handles are allocated first, then the 38 allocations in
+    // `computeBlockMseScales`, then the alpha buffer and modified counts.
+    // Stop before an index the call can satisfy: that would run the pass.
     for ([_]struct { format: Format, start: usize, end: usize }{
         .{ .format = .bc3, .start = 37, .end = 41 },
         .{ .format = .bc5, .start = 0, .end = 4 },
@@ -2330,6 +2493,23 @@ test "an allocation failure in the threaded pass is returned, not leaked" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Harness.run, .{});
+}
+
+test "MSE scale calculation releases scratch before returning scales" {
+    const blocks_x = 5;
+    const blocks_y = 3;
+    const count = blocks_x * blocks_y;
+    const pixels: [count * 16]Rgba = @splat(.{ 0, 0, 0, 255 });
+    var scratch: [128]u32 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&scratch));
+    const allocator = fixed.allocator();
+
+    for (0..2) |_| {
+        const scales = try computeBlockMseScales(allocator, &pixels, blocks_x, blocks_y);
+        defer allocator.free(scales);
+        try testing.expectEqual(@as(usize, count * @sizeOf(f32)), fixed.end_index);
+    }
+    try testing.expectEqual(@as(usize, 0), fixed.end_index);
 }
 
 test "an allocation failure while computing the scales is returned, not leaked" {

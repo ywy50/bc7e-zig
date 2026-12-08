@@ -13,10 +13,9 @@
 
 const std = @import("std");
 const flate = std.compress.flate;
-const dds = @import("dds.zig");
 
 pub const Rgba = [4]u8;
-pub const Format = dds.Format;
+pub const Format = @import("compressed_texture.zig").Format;
 
 const max_value: f64 = 255.0;
 
@@ -34,15 +33,15 @@ pub const Metrics = struct {
     count: usize,
 };
 
-/// The channels a format's decode actually carries. BC4 stores one and BC5
-/// two; BC1's punch-through alpha is still a decoded channel. Comparing a
-/// channel the format does not store against the source measures the decoded
-/// zeros, not the encoder, so the report says `-` for it.
+/// The stored channels a format can report. BC4 stores one, BC5 stores two,
+/// and only the punch-through BC1 variant carries alpha. The report marks
+/// missing channels with `-`.
 pub fn carriedChannels(format: Format) [4]bool {
     return switch (format) {
         .bc4 => .{ true, false, false, false },
         .bc5 => .{ true, true, false, false },
-        .bc1, .bc1_rgba, .bc3, .bc7 => .{ true, true, true, true },
+        .bc1 => .{ true, true, true, false },
+        .bc1_rgba, .bc3, .bc7 => .{ true, true, true, true },
     };
 }
 
@@ -127,15 +126,17 @@ pub fn metrics(source: []const Rgba, decoded: []const Rgba) Metrics {
 /// The zlib size of a block payload, the number the report quotes as the rate
 /// the encoder's output costs before any container overhead.
 pub fn deflateSize(allocator: std.mem.Allocator, bytes: []const u8) !usize {
-    var out = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
-    defer out.deinit();
+    // Count the zlib stream without keeping its compressed bytes.
+    // Give the compressor writable space for its bit buffer and count the
+    // produced bytes as the buffer drains.
+    const buffer = try allocator.alloc(u8, 4096);
+    defer allocator.free(buffer);
+    var out: std.Io.Writer.Discarding = .init(buffer);
     var window: [flate.max_window_len]u8 = undefined;
-    // This buffer reports a failed growth as WriteFailed. The only writer is
-    // the buffer, so that is the allocator, not a file.
-    var zlib = flate.Compress.init(&out.writer, &window, .zlib, .default) catch return error.OutOfMemory;
-    zlib.writer.writeAll(bytes) catch return error.OutOfMemory;
-    zlib.finish() catch return error.OutOfMemory;
-    return out.written().len;
+    var zlib = flate.Compress.init(&out.writer, &window, .zlib, .default) catch unreachable;
+    zlib.writer.writeAll(bytes) catch unreachable;
+    zlib.finish() catch unreachable;
+    return @intCast(out.fullCount());
 }
 
 /// Count the BC7 mode of every 16-byte block. A block with no mode bit set is
@@ -163,8 +164,8 @@ pub fn carriedName(carried: [4]bool) []const u8 {
     return "-";
 }
 
-/// Write the report. Lines are laid out as columns and kept inside 80 columns,
-/// so the file reads in a terminal as well as in an editor.
+/// Write the human-readable report with aligned metric columns. The input
+/// path occupies the rest of its line and can extend beyond the table width.
 pub fn write(
     writer: *std.Io.Writer,
     name: []const u8,
@@ -174,8 +175,7 @@ pub fn write(
     /// original counts the padding of a picture whose edge blocks are partial.
     padded_texels: usize,
     format_name: []const u8,
-    /// The channels `format` decodes. A row for a channel it does not carry
-    /// prints `-`: the number would measure the source against decoded zeros.
+    /// The channels the format stores. A row for a missing channel prints `-`.
     carried: [4]bool,
     levels: usize,
     threads: usize,
@@ -185,10 +185,7 @@ pub fn write(
     modes: ?[8]u32,
 ) !void {
     try writer.print("bc7enc report\n", .{});
-    // `input` is one field that runs to the end of its line. CR and LF are
-    // legal in a POSIX name; either byte would start another record, and a
-    // later key would no longer be one per line. U+FFFD stands in for that
-    // byte. Every other byte, including non-ASCII, is copied as given.
+    // Keep path controls from introducing records or acting on a terminal.
     try writer.writeAll("  input      ");
     try writeSingleLine(writer, name);
     try writer.writeByte('\n');
@@ -249,15 +246,14 @@ pub fn write(
     }
 }
 
-/// Copy `text`, with each CR or LF replaced by U+FFFD.
+/// Copy `text`, replacing each ASCII control byte with U+FFFD.
 ///
-/// Those two bytes are the report's record separators and are also legal in a
-/// POSIX path. Replacing them keeps `input` on one line. The substitute is one
-/// Unicode scalar, so a multibyte character elsewhere in the name is not split.
+/// Replacing those bytes keeps `input` on one line and keeps ASCII terminal
+/// controls out of the report. Multibyte UTF-8 characters are copied intact.
 fn writeSingleLine(writer: *std.Io.Writer, text: []const u8) !void {
     var start: usize = 0;
     for (text, 0..) |byte, index| {
-        if (byte != '\n' and byte != '\r') continue;
+        if (!std.ascii.isControl(byte)) continue;
         try writer.writeAll(text[start..index]);
         try writer.writeAll("\u{FFFD}");
         start = index + 1;
@@ -344,9 +340,30 @@ test "the deflate size is smaller than the payload it measures" {
         state = state *% 1664525 +% 1013904223;
         byte.* = @truncate(state >> 24);
     }
-    const noise_size = try deflateSize(testing.allocator, &noise);
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const noise_size = try deflateSize(fixed.allocator(), &noise);
     try testing.expect(noise_size > size);
     try testing.expect(noise_size > noise.len);
+}
+
+test "measuring a large deflate stream uses a fixed output buffer" {
+    const noise = try testing.allocator.alloc(u8, 128 * 1024);
+    defer testing.allocator.free(noise);
+    var prng = std.Random.DefaultPrng.init(0xc0ffee);
+    prng.random().bytes(noise);
+
+    var expected = try std.Io.Writer.Allocating.initCapacity(testing.allocator, 4096);
+    defer expected.deinit();
+    var window: [flate.max_window_len]u8 = undefined;
+    var zlib = try flate.Compress.init(&expected.writer, &window, .zlib, .default);
+    try zlib.writer.writeAll(noise);
+    try zlib.finish();
+
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    try testing.expect(expected.written().len > buffer.len);
+    try testing.expectEqual(expected.written().len, try deflateSize(fixed.allocator(), noise));
 }
 
 test "the mode histogram counts each mode and rejects an empty block" {
@@ -408,12 +425,14 @@ test "an allocator failure while deflating is OutOfMemory" {
 test "a format's report masks the channels it does not carry" {
     var a: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
     var b: [16]Rgba = @splat(.{ 0, 0, 0, 255 });
-    a[0][0] = 255; // one red error, everything else exact
+    // Distinct errors make substituting any channel change the pooled score.
+    a[0] = .{ 255, 51, 85, 238 };
     const m = metrics(&a, &b);
+    const red_psnr = 12.041199826559248;
+    const rg_psnr = 14.881166390211256;
 
-    // Pooling only red gives the single-channel figure, not the 3x pooled one.
-    try testing.expectApproxEqAbs(10.0 * std.math.log10(16.0), psnrChannels(m, carriedChannels(.bc4)).?, 1e-9);
-    try testing.expectApproxEqAbs(10.0 * std.math.log10(16.0 * 2.0), psnrChannels(m, carriedChannels(.bc5)).?, 1e-9);
+    try testing.expectApproxEqAbs(red_psnr, psnrChannels(m, carriedChannels(.bc4)).?, 1e-9);
+    try testing.expectApproxEqAbs(rg_psnr, psnrChannels(m, carriedChannels(.bc5)).?, 1e-9);
     // The four-channel format pools all four, which is the report's rgba row;
     // its rgb row is the three-channel figure the metric already carries.
     try testing.expectApproxEqAbs(m.psnr_rgba, psnrChannels(m, carriedChannels(.bc7)).?, 1e-9);
@@ -422,8 +441,8 @@ test "a format's report masks the channels it does not carry" {
     // RGBA figure, or the three-channel one for BC4, still passes the checks
     // above.
     try testing.expectApproxEqAbs(m.psnr_rgb, pooledColourPsnr(m, carriedChannels(.bc7)), 1e-9);
-    try testing.expectApproxEqAbs(10.0 * std.math.log10(16.0), pooledColourPsnr(m, carriedChannels(.bc4)), 1e-9);
-    try testing.expectApproxEqAbs(10.0 * std.math.log10(32.0), pooledColourPsnr(m, carriedChannels(.bc5)), 1e-9);
+    try testing.expectApproxEqAbs(red_psnr, pooledColourPsnr(m, carriedChannels(.bc4)), 1e-9);
+    try testing.expectApproxEqAbs(rg_psnr, pooledColourPsnr(m, carriedChannels(.bc5)), 1e-9);
     try testing.expectEqualSlices(bool, &carriedChannels(.bc4), &[_]bool{ true, false, false, false });
     try testing.expectEqualSlices(bool, &carriedChannels(.bc5), &[_]bool{ true, true, false, false });
     try testing.expectEqualStrings("r", carriedName(carriedChannels(.bc4)));
@@ -437,11 +456,8 @@ test "a format's report masks the channels it does not carry" {
     const text = out.written();
     try testing.expect(std.mem.indexOf(u8, text, "  g              -         -         -") != null);
     try testing.expect(std.mem.indexOf(u8, text, "  rgb            -         -         -") != null);
-    // The rgba row is dashes. Matching the substring "rgba" would also pass if
-    // that row printed a pooled figure, and "psnr per bit   r" is a prefix of
-    // "psnr per bit   rgba".
     try testing.expect(std.mem.indexOf(u8, text, "  rgba           -         -         -") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  psnr per bit   r ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  psnr per bit   r   30103.0\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "psnr per bit   rgba") == null);
     try testing.expect(std.mem.indexOf(u8, text, "  r        255.000") != null);
 
@@ -451,30 +467,21 @@ test "a format's report masks the channels it does not carry" {
     const text5 = out5.written();
     try testing.expect(std.mem.indexOf(u8, text5, "  b              -         -         -") != null);
     try testing.expect(std.mem.indexOf(u8, text5, "  rgba           -         -         -") != null);
-    try testing.expect(std.mem.indexOf(u8, text5, "\n  psnr per bit   rg ") != null);
+    try testing.expect(std.mem.indexOf(u8, text5, "\n  psnr per bit   rg   37202.9\n") != null);
     try testing.expect(std.mem.indexOf(u8, text5, "psnr per bit   rgba") == null);
     try testing.expect(std.mem.indexOf(u8, text5, "  r        255.000") != null);
 
-    // The four-channel rows are numbers, and each names its own figure: red's
-    // 12.041 dB, RGB's 16.812 dB, RGBA's 18.062 dB. The BC4 and BC5 reports
-    // above never take this branch, so a swapped pair or a dash in place of
-    // the number would still pass.
+    // BC7 prints both the RGB and RGBA scores.
     var out7 = std.Io.Writer.Allocating.init(testing.allocator);
     defer out7.deinit();
     try write(&out7.writer, "a.png", 4, 4, 16, "bc7", carriedChannels(.bc7), 1, 1, 8, 8, m, null);
     const text7 = out7.written();
     try testing.expect(std.mem.indexOf(u8, text7, "  r        255.000    63.750    12.041") != null);
-    try testing.expect(std.mem.indexOf(u8, text7, "  g          0.000     0.000       inf") != null);
-    try testing.expect(std.mem.indexOf(u8, text7, "  rgb            -         -    16.812") != null);
-    try testing.expect(std.mem.indexOf(u8, text7, "  rgba           -         -    18.062") != null);
+    try testing.expect(std.mem.indexOf(u8, text7, "  g         51.000    12.750    26.021") != null);
+    try testing.expect(std.mem.indexOf(u8, text7, "  rgb            -         -    16.201") != null);
+    try testing.expect(std.mem.indexOf(u8, text7, "  rgba           -         -    17.434") != null);
     try testing.expect(std.mem.indexOf(u8, text7, "  rgb            -         -         -") == null);
-    const bits_per_texel = 8.0 * 8.0 / 16.0;
-    var per_buf: [96]u8 = undefined;
-    const per_line = std.fmt.bufPrint(&per_buf, "\n  psnr per bit   rgb {d:>9.1}   rgba {d:>9.1}\n", .{
-        m.psnr_rgb / bits_per_texel * 10000.0,
-        m.psnr_rgba / bits_per_texel * 10000.0,
-    }) catch unreachable;
-    try testing.expect(std.mem.indexOf(u8, text7, per_line) != null);
+    try testing.expect(std.mem.indexOf(u8, text7, "\n  psnr per bit   rgb   40503.1   rgba   43584.7\n") != null);
 }
 
 test "a line break in the input path stays on the input line" {
@@ -484,12 +491,12 @@ test "a line break in the input path stays on the input line" {
     const m = metrics(&.{}, &.{});
     var out = std.Io.Writer.Allocating.init(testing.allocator);
     defer out.deinit();
-    const name = "caf\xc3\xa9\n  picture    9x9\r\xf0\x9f\x98\x80.png";
+    const name = "caf\xc3\xa9\n  picture    9x9\r\xf0\x9f\x98\x80\x1b.png";
     try write(&out.writer, name, 1, 1, 0, "bc7", carriedChannels(.bc7), 1, 1, 0, 0, m, null);
     const text = out.written();
     var lines = std.mem.splitScalar(u8, text, '\n');
     try testing.expectEqualStrings("bc7enc report", lines.next().?);
     const input_line = lines.next().?;
-    try testing.expectEqualStrings("  input      caf\xc3\xa9\u{FFFD}  picture    9x9\u{FFFD}\xf0\x9f\x98\x80.png", input_line);
+    try testing.expectEqualStrings("  input      caf\xc3\xa9\u{FFFD}  picture    9x9\u{FFFD}\xf0\x9f\x98\x80\u{FFFD}.png", input_line);
     try testing.expectEqualStrings("  picture    1x1", lines.next().?);
 }

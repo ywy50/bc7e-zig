@@ -75,14 +75,16 @@ payload() { tail -c +149 "$1"; }
 # The measurement reads the blocks, not the container: the original's DDS for
 # a picture under four texels a side declares no mip level, which psnr refuses.
 rgba_psnr() {
-    payload "$4" >"$work/measure.bin"
-    # This function runs inside a substitution, so a failing psnr would not
-    # stop the script; an empty figure would be printed as 0 dB.
-    local value
-    value=$("$psnr" --format bc7 "$1" "$2" "$3" "$work/measure.bin" | sed -n 's/.*rgba=\([^ ]*\) dB.*/\1/p') || true
+    payload "$4" >"$work/measure.bin" || return
+    local value status
+    value=$("$psnr" --format bc7 "$1" "$2" "$3" "$work/measure.bin" | sed -n 's/.*rgba=\([^ ]*\) dB.*/\1/p') || {
+        status=$?
+        printf 'corpus-compare: PSNR measurement failed for %s (status %s)\n' "$4" "$status" >&2
+        return "$status"
+    }
     case "$value" in
         ''|*[[:space:]]*)
-            echo "corpus-compare: PSNR measurement produced no rgba figure" >&2
+            printf 'corpus-compare: PSNR measurement produced no rgba figure for %s\n' "$4" >&2
             return 1
             ;;
     esac
@@ -144,14 +146,19 @@ SIZE
     rdo_size=$(payload "$work/rdo.dds" | zstd -19 -c | wc -c)
     same=no
     if payload "$work/rdo.dds" | cmp -s - <(payload "$work/rdo-ref.dds"); then same=yes; fi
-    rdo_rows="$rdo_rows| $name | $(payload "$work/plain.dds" | wc -c) | $plain_size | $rdo_size | $(awk -v a="$plain_size" -v b="$rdo_size" 'BEGIN { printf "%.1f%%", (a - b) * 100 / a }') | $(rgba_psnr "$work/src.rgba" "$w" "$h" "$work/plain.dds") | $(rgba_psnr "$work/src.rgba" "$w" "$h" "$work/rdo.dds") | $same |
+    # A combined assignment only returns the last substitution's status.
+    payload_bytes=$(payload "$work/plain.dds" | wc -c)
+    saved=$(awk -v a="$plain_size" -v b="$rdo_size" 'BEGIN { printf "%.1f%%", (a - b) * 100 / a }')
+    plain_psnr=$(rgba_psnr "$work/src.rgba" "$w" "$h" "$work/plain.dds")
+    rdo_psnr=$(rgba_psnr "$work/src.rgba" "$w" "$h" "$work/rdo.dds")
+    rdo_rows="$rdo_rows| $name | $payload_bytes | $plain_size | $rdo_size | $saved | $plain_psnr | $rdo_psnr | $same |
 "
 
     # Decoders that are not the tool's own.
     outside_pictures=$((outside_pictures + 1))
     line=$(uv run --quiet tools/decode-outside.py "$work/plain.dds" "$work/unpacked.png") || outside_bad=$((outside_bad + 1))
     case "$line" in *"gpu max="*) gpu_seen=${line#*\(} ;; esac
-    case "$line" in *unavailable* | *skipped*) gpu_missing=1 ;; esac
+    case "$line" in *unavailable* | *skipped* | *gpu=failed*) gpu_missing=1 ;; esac
     # Every level of a mip chain, not only the top one.
     level=0
     lw=$w
@@ -207,15 +214,26 @@ printf -- '- texture2ddecoder, Pillow reading the DDS itself, and the graphics c
 if [ -n "$gpu_seen" ] && [ -z "${gpu_missing:-}" ]; then
     printf -- '- Graphics card: %s\n' "${gpu_seen%)}"
 else
-    printf -- '- Graphics card: not checked on every picture; no headless OpenGL context.\n'
+    printf -- '- Graphics card: GPU checks did not complete for every picture.\n'
 fi
 printf -- '- Every level of each picture'"'"'s BC7 mip chain through texture2ddecoder and the graphics card: %d of %d levels differ; the card decoded %d of them.\n' "$mip_bad" "$mip_levels" "$((mip_levels - mip_no_gpu))"
-printf -- '- BC1, BC3, BC4 and BC5 through the same two decoders, largest difference over every picture:\n'
-printf '%s' "$other_lines" | awk '
+printf -- '- BC1, BC3, BC4 and BC5, largest difference over the pictures each decoder checked:\n'
+printf '%s' "$other_lines" | awk -v pictures="$outside_pictures" '
     { for (i = 1; i <= NF; i++) { if ($i == "software") { split($(i + 1), a, "="); if (a[2] > soft[$1]) soft[$1] = a[2] + 0; seen[$1] = 1 }
                                   if ($i == "pillow") { split($(i + 1), c, "="); if (c[2] > pil[$1]) pil[$1] = c[2] + 0 }
-                                  if ($i == "gpu") { split($(i + 1), b, "="); if (b[2] > card[$1]) card[$1] = b[2] + 0 } } }
-    END { for (f in seen) printf "  - %s: software %d, Pillow reading the DDS %d, graphics card %d\n", f, soft[f], pil[f], card[f] }' | sort
+                                  if ($i == "gpu" && $(i + 1) ~ /^max=[0-9]+$/) {
+                                      split($(i + 1), b, "="); if (b[2] > card[$1]) card[$1] = b[2] + 0
+                                      card_checked[$1]++
+                                  } } }
+    END {
+        for (f in seen) {
+            printf "  - %s: software %d, Pillow reading the DDS %d, ", f, soft[f], pil[f]
+            if (card_checked[f])
+                printf "graphics card %d (%d of %d pictures checked)\n", card[f], card_checked[f], pictures
+            else
+                print "graphics card not checked"
+        }
+    }' | sort
 printf -- '- ImageMagick'"'"'s DDS reader against the tool'"'"'s own decode, on the %d pictures whose sides are multiples of four: %d differ:%s\n' "$magick_checked" "$magick_bad" "${magick_names:- none}"
 if [ -n "$ktx" ]; then
     # shellcheck disable=SC2016 # backticks are markdown in the report, not command substitution

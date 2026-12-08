@@ -145,7 +145,7 @@ pub fn encodeBc4Hq(
     mode_flags: u32,
     force_selectors: ?*const [16]u8,
 ) Bc4Result {
-    std.debug.assert(mode_flags != 0);
+    std.debug.assert(mode_flags & BC4_USE_ALL_MODES != 0);
     // A BC4 selector is a 3-bit field. Upstream indexes its value table with
     // the forced selector; a larger value is out of range.
     if (force_selectors) |forced| {
@@ -234,7 +234,8 @@ pub fn encodeBc4Hq(
 
 /// BC5 with the HQ BC4 encoder on two channels.
 pub fn encodeBc5Hq(pixels: *const [16][4]u8, chan0: usize, chan1: usize, search_rad: u32, mode_flags: u32) [16]u8 {
-    std.debug.assert(chan0 < 4 and chan1 < 4 and mode_flags != 0);
+    std.debug.assert(chan0 < 4);
+    std.debug.assert(chan1 < 4);
     var red: [16]u8 = undefined;
     var green: [16]u8 = undefined;
     for (pixels, 0..) |pixel, i| {
@@ -416,28 +417,34 @@ const MatchEntry = struct {
     e: u8,
 };
 
-var g_approx: Bc1Approx = .ideal;
-var g_initialized: bool = false;
-var g_init_mutex: std.atomic.Mutex = .unlocked;
+var table_lock: std.Io.RwLock = .init;
+// Only the futex operations are used. They work from the caller's threads
+// without starting an I/O worker pool.
+const lock_io = std.Io.Threaded.global_single_threaded.io();
+
+const MatchTables = struct {
+    mode: Bc1Approx,
+    match5_equals1: [256]MatchEntry,
+    match6_equals1: [256]MatchEntry,
+    match5_half: [256]MatchEntry,
+    match6_half: [256]MatchEntry,
+};
+
+const approx_count = std.enums.values(Bc1Approx).len;
+var g_active_tables: std.atomic.Value(?*const MatchTables) = .init(null);
+var g_common_ready: bool = false;
+var g_mode_ready: [approx_count]bool = @splat(false);
+var g_mode_tables: [approx_count]MatchTables = undefined;
 
 var g_unique4: [NUM_UNIQUE4][4]u8 = undefined;
 var g_unique3: [NUM_UNIQUE3][3]u8 = undefined;
 var g_best3: [NUM_UNIQUE3][32]u8 = undefined;
 var g_best4: [NUM_UNIQUE4][128]u16 = undefined;
 
-var g_match5_equals1: [256]MatchEntry = undefined;
-var g_match6_equals1: [256]MatchEntry = undefined;
-var g_match5_half: [256]MatchEntry = undefined;
-var g_match6_half: [256]MatchEntry = undefined;
-
 var g_total_ordering4_hash: [4096]u16 = @splat(0);
 var g_total_ordering3_hash: [256]u16 = @splat(0);
 var g_selector_factors4: [NUM_UNIQUE4][3]f32 = undefined;
 var g_selector_factors3: [NUM_UNIQUE3][3]f32 = undefined;
-
-fn iabs(v: i32) u32 {
-    return @intCast(if (v < 0) -v else v);
-}
 
 fn scale5(v: u32) u32 {
     return (v << 3) | (v >> 2);
@@ -483,44 +490,26 @@ fn interpHalf6(c0: u32, c1: u32, mode: Bc1Approx) u32 {
     };
 }
 
-fn prepareSingleColorTable(table: *[256]MatchEntry, expand: []const u8, size: u32, mode: Bc1Approx) void {
-    for (0..256) |i| {
-        var lowest_e: i32 = 256;
-        for (0..size) |lo| {
-            const lo_e: u32 = expand[lo];
-            for (0..size) |hi| {
-                const hi_e: u32 = expand[hi];
-                const v: u32 = if (size == 32)
-                    interp5(@intCast(hi), @intCast(lo), hi_e, lo_e, mode)
-                else
-                    interp6(hi_e, lo_e, mode);
-                var e: i32 = @intCast(iabs(@as(i32, @intCast(v)) - @as(i32, @intCast(i))));
-                if (mode == .ideal or mode == .ideal_round4) {
-                    e += @intCast((iabs(@as(i32, @intCast(hi_e)) - @as(i32, @intCast(lo_e))) * 3) / 100);
-                }
-                if (e < lowest_e or (e == lowest_e and lo == hi)) {
-                    table[i] = .{ .hi = @intCast(hi), .lo = @intCast(lo), .e = @intCast(e) };
-                    lowest_e = e;
-                }
-            }
-        }
-    }
-}
+fn prepareColorTable(
+    table: *[256]MatchEntry,
+    expand: []const u8,
+    mode: Bc1Approx,
+    comptime ratio: enum { two_thirds, half },
+) void {
+    const interpolate5 = if (ratio == .half) interpHalf5 else interp5;
+    const interpolate6 = if (ratio == .half) interpHalf6 else interp6;
 
-fn prepareHalfColorTable(table: *[256]MatchEntry, expand: []const u8, size: u32, mode: Bc1Approx) void {
     for (0..256) |i| {
         var lowest_e: i32 = 256;
-        for (0..size) |lo| {
-            const lo_e: u32 = expand[lo];
-            for (0..size) |hi| {
-                const hi_e: u32 = expand[hi];
-                const v: u32 = if (size == 32)
-                    interpHalf5(@intCast(hi), @intCast(lo), hi_e, lo_e, mode)
+        for (expand, 0..) |lo_e, lo| {
+            for (expand, 0..) |hi_e, hi| {
+                const v = if (expand.len == 32)
+                    interpolate5(@intCast(hi), @intCast(lo), hi_e, lo_e, mode)
                 else
-                    interpHalf6(hi_e, lo_e, mode);
-                var e: i32 = @intCast(iabs(@as(i32, @intCast(v)) - @as(i32, @intCast(i))));
+                    interpolate6(hi_e, lo_e, mode);
+                var e: i32 = @intCast(@abs(@as(i32, @intCast(v)) - @as(i32, @intCast(i))));
                 if (mode == .ideal or mode == .ideal_round4) {
-                    e += @intCast((iabs(@as(i32, @intCast(hi_e)) - @as(i32, @intCast(lo_e))) * 3) / 100);
+                    e += @intCast((@abs(@as(i32, @intCast(hi_e)) - @as(i32, @intCast(lo_e))) * 3) / 100);
                 }
                 if (e < lowest_e or (e == lowest_e and lo == hi)) {
                     table[i] = .{ .hi = @intCast(hi), .lo = @intCast(lo), .e = @intCast(e) };
@@ -568,16 +557,38 @@ fn computeSelectorFactors3(h: [3]u8, out: *[3]f32) void {
     out[2] = z00 * det;
 }
 
-/// Load the tables, compute the single-colour match tables and selector
-/// factors. Idempotent for one mode; calling it with a different mode rebuilds
-/// the match tables, as upstream allows.
+/// Select the process-wide BC1 approximation, building its tables on first use.
+/// A block already encoding keeps the approximation it started with.
 pub fn init(mode: Bc1Approx) void {
-    while (!g_init_mutex.tryLock()) std.atomic.spinLoopHint();
-    defer g_init_mutex.unlock();
+    _ = selectTables(mode);
+}
 
-    if (g_initialized and g_approx == mode) return;
-    g_approx = mode;
+fn selectTables(requested: ?Bc1Approx) *const MatchTables {
+    table_lock.lockUncancelable(lock_io);
+    defer table_lock.unlock(lock_io);
 
+    // A lazy initializer may have waited behind an explicit init. Keep the
+    // mode that was installed while it waited.
+    if (g_active_tables.load(.monotonic)) |active| {
+        if ((requested orelse active.mode) == active.mode) return active;
+    }
+    if (!g_common_ready) {
+        initCommonTables();
+        g_common_ready = true;
+    }
+
+    const mode = requested orelse .ideal;
+    const index = @backingInt(mode);
+    const tables = &g_mode_tables[index];
+    if (!g_mode_ready[index]) {
+        initMatchTables(tables, mode);
+        g_mode_ready[index] = true;
+    }
+    g_active_tables.store(tables, .release);
+    return tables;
+}
+
+fn initCommonTables() void {
     const blob = @embedFile("rgbcx/tables.bin");
     for (0..NUM_UNIQUE4) |i| {
         for (0..4) |j| g_unique4[i][j] = blob[OFF_UNIQUE4 + i * 4 + j];
@@ -593,16 +604,6 @@ pub fn init(mode: Bc1Approx) void {
             g_best4[i][j] = std.mem.readInt(u16, blob[OFF_BEST4 + (i * 128 + j) * 2 ..][0..2], .little);
         }
     }
-
-    var expand5: [32]u8 = undefined;
-    var expand6: [64]u8 = undefined;
-    for (0..32) |i| expand5[i] = @intCast(scale5(@intCast(i)));
-    for (0..64) |i| expand6[i] = @intCast(scale6(@intCast(i)));
-
-    prepareSingleColorTable(&g_match5_equals1, &expand5, 32, mode);
-    prepareHalfColorTable(&g_match5_half, &expand5, 32, mode);
-    prepareSingleColorTable(&g_match6_equals1, &expand6, 64, mode);
-    prepareHalfColorTable(&g_match6_half, &expand6, 64, mode);
 
     @memset(&g_total_ordering4_hash, 0);
     @memset(&g_total_ordering3_hash, 0);
@@ -622,8 +623,19 @@ pub fn init(mode: Bc1Approx) void {
         }
         computeSelectorFactors3(h, &g_selector_factors3[i]);
     }
+}
 
-    @atomicStore(bool, &g_initialized, true, .release);
+fn initMatchTables(tables: *MatchTables, mode: Bc1Approx) void {
+    var expand5: [32]u8 = undefined;
+    var expand6: [64]u8 = undefined;
+    for (0..32) |i| expand5[i] = @intCast(scale5(@intCast(i)));
+    for (0..64) |i| expand6[i] = @intCast(scale6(@intCast(i)));
+
+    tables.mode = mode;
+    prepareColorTable(&tables.match5_equals1, &expand5, mode, .two_thirds);
+    prepareColorTable(&tables.match5_half, &expand5, mode, .half);
+    prepareColorTable(&tables.match6_equals1, &expand6, mode, .two_thirds);
+    prepareColorTable(&tables.match6_half, &expand6, mode, .half);
 }
 
 test "the BC1 tables load with the published entries" {
@@ -637,13 +649,14 @@ test "the BC1 tables load with the published entries" {
 
 test "the match tables prefer exact endpoints" {
     init(.ideal);
-    try std.testing.expectEqual(@as(u8, 0), g_match5_equals1[0].hi);
-    try std.testing.expectEqual(@as(u8, 0), g_match5_equals1[0].lo);
-    try std.testing.expectEqual(@as(u8, 0), g_match5_equals1[0].e);
-    try std.testing.expectEqual(@as(u8, 31), g_match5_equals1[255].hi);
-    try std.testing.expectEqual(@as(u8, 31), g_match5_equals1[255].lo);
-    try std.testing.expectEqual(@as(u8, 63), g_match6_equals1[255].hi);
-    try std.testing.expectEqual(@as(u8, 63), g_match6_equals1[255].lo);
+    const tables = activeTables();
+    try std.testing.expectEqual(@as(u8, 0), tables.match5_equals1[0].hi);
+    try std.testing.expectEqual(@as(u8, 0), tables.match5_equals1[0].lo);
+    try std.testing.expectEqual(@as(u8, 0), tables.match5_equals1[0].e);
+    try std.testing.expectEqual(@as(u8, 31), tables.match5_equals1[255].hi);
+    try std.testing.expectEqual(@as(u8, 31), tables.match5_equals1[255].lo);
+    try std.testing.expectEqual(@as(u8, 63), tables.match6_equals1[255].hi);
+    try std.testing.expectEqual(@as(u8, 63), tables.match6_equals1[255].lo);
 }
 
 // --- BC1 encoder ---
@@ -972,7 +985,7 @@ fn computeLeastSquaresEndpoints3Sel(
     return true;
 }
 
-fn bc1GetBlockColors4(br: *[4]u32, bg: *[4]u32, bb: *[4]u32, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32) void {
+fn bc1GetBlockColors4(mode: Bc1Approx, br: *[4]u32, bg: *[4]u32, bb: *[4]u32, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32) void {
     br[0] = (lr << 3) | (lr >> 2);
     bg[0] = (lg << 2) | (lg >> 4);
     bb[0] = (lb << 3) | (lb >> 2);
@@ -980,7 +993,7 @@ fn bc1GetBlockColors4(br: *[4]u32, bg: *[4]u32, bb: *[4]u32, lr: u32, lg: u32, l
     bg[3] = (hg << 2) | (hg >> 4);
     bb[3] = (hb << 3) | (hb >> 2);
 
-    switch (g_approx) {
+    switch (mode) {
         .ideal => {
             br[1] = (br[0] * 2 + br[3]) / 3;
             bg[1] = (bg[0] * 2 + bg[3]) / 3;
@@ -1016,7 +1029,7 @@ fn bc1GetBlockColors4(br: *[4]u32, bg: *[4]u32, bb: *[4]u32, lr: u32, lg: u32, l
     }
 }
 
-fn bc1GetBlockColors3(br: *[4]u32, bg: *[4]u32, bb: *[4]u32, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32) void {
+fn bc1GetBlockColors3(mode: Bc1Approx, br: *[4]u32, bg: *[4]u32, bb: *[4]u32, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32) void {
     br[0] = (lr << 3) | (lr >> 2);
     bg[0] = (lg << 2) | (lg >> 4);
     bb[0] = (lb << 3) | (lb >> 2);
@@ -1024,7 +1037,7 @@ fn bc1GetBlockColors3(br: *[4]u32, bg: *[4]u32, bb: *[4]u32, lr: u32, lg: u32, l
     bg[1] = (hg << 2) | (hg >> 4);
     bb[1] = (hb << 3) | (hb >> 2);
 
-    switch (g_approx) {
+    switch (mode) {
         .ideal, .ideal_round4 => {
             br[2] = (br[0] + br[1]) / 2;
             bg[2] = (bg[0] + bg[1]) / 2;
@@ -1043,7 +1056,7 @@ fn bc1GetBlockColors3(br: *[4]u32, bg: *[4]u32, bb: *[4]u32, lr: u32, lg: u32, l
     }
 }
 
-fn bc1FindSels4Noerr(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, force: ?*const [16]u8) void {
+fn bc1FindSels4Noerr(mode: Bc1Approx, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, force: ?*const [16]u8) void {
     if (force) |f| {
         sels.* = f.*;
         return;
@@ -1052,7 +1065,7 @@ fn bc1FindSels4Noerr(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u3
     var br: [4]u32 = undefined;
     var bg: [4]u32 = undefined;
     var bb: [4]u32 = undefined;
-    bc1GetBlockColors4(&br, &bg, &bb, lr, lg, lb, hr, hg, hb);
+    bc1GetBlockColors4(mode, &br, &bg, &bb, lr, lg, lb, hr, hg, hb);
 
     var ar: i32 = @as(i32, @intCast(br[3])) - @as(i32, @intCast(br[0]));
     var ag: i32 = @as(i32, @intCast(bg[3])) - @as(i32, @intCast(bg[0]));
@@ -1087,11 +1100,11 @@ fn bc1FindSels4Noerr(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u3
     }
 }
 
-fn bc1FindSels4Fasterr(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32) u32 {
+fn bc1FindSels4Fasterr(mode: Bc1Approx, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32) u32 {
     var br: [4]u32 = undefined;
     var bg: [4]u32 = undefined;
     var bb: [4]u32 = undefined;
-    bc1GetBlockColors4(&br, &bg, &bb, lr, lg, lb, hr, hg, hb);
+    bc1GetBlockColors4(mode, &br, &bg, &bb, lr, lg, lb, hr, hg, hb);
 
     var ar: i32 = @as(i32, @intCast(br[3])) - @as(i32, @intCast(br[0]));
     var ag: i32 = @as(i32, @intCast(bg[3])) - @as(i32, @intCast(bg[0]));
@@ -1149,11 +1162,11 @@ fn bc1FindSels4Fasterr(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: 
     return total_err;
 }
 
-fn bc1FindSels4Check2(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32) u32 {
+fn bc1FindSels4Check2(mode: Bc1Approx, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32) u32 {
     var br: [4]u32 = undefined;
     var bg: [4]u32 = undefined;
     var bb: [4]u32 = undefined;
-    bc1GetBlockColors4(&br, &bg, &bb, lr, lg, lb, hr, hg, hb);
+    bc1GetBlockColors4(mode, &br, &bg, &bb, lr, lg, lb, hr, hg, hb);
 
     const dr: i32 = @as(i32, @intCast(br[3])) - @as(i32, @intCast(br[0]));
     const dg: i32 = @as(i32, @intCast(bg[3])) - @as(i32, @intCast(bg[0]));
@@ -1201,11 +1214,11 @@ fn bc1FindSels4Check2(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u
     return total_err;
 }
 
-fn bc1FindSels4Fullerr(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32) u32 {
+fn bc1FindSels4Fullerr(mode: Bc1Approx, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32) u32 {
     var br: [4]u32 = undefined;
     var bg: [4]u32 = undefined;
     var bb: [4]u32 = undefined;
-    bc1GetBlockColors4(&br, &bg, &bb, lr, lg, lb, hr, hg, hb);
+    bc1GetBlockColors4(mode, &br, &bg, &bb, lr, lg, lb, hr, hg, hb);
 
     var total_err: u32 = 0;
 
@@ -1239,14 +1252,14 @@ fn bc1FindSels4Fullerr(pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: 
     return total_err;
 }
 
-fn bc1FindSels4(flags: u32, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32, force: ?*const [16]u8) u32 {
+fn bc1FindSels4(mode: Bc1Approx, flags: u32, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32, force: ?*const [16]u8) u32 {
     if (force) |f| {
         sels.* = f.*;
 
         var br: [4]u32 = undefined;
         var bg: [4]u32 = undefined;
         var bb: [4]u32 = undefined;
-        bc1GetBlockColors4(&br, &bg, &bb, lr, lg, lb, hr, hg, hb);
+        bc1GetBlockColors4(mode, &br, &bg, &bb, lr, lg, lb, hr, hg, hb);
 
         var err: u32 = 0;
         for (0..16) |i| {
@@ -1262,17 +1275,17 @@ fn bc1FindSels4(flags: u32, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32,
     }
 
     if ((flags & cEncodeBC1UseFasterMSEEval) != 0)
-        return bc1FindSels4Fasterr(pixels, lr, lg, lb, hr, hg, hb, sels, cur_err);
+        return bc1FindSels4Fasterr(mode, pixels, lr, lg, lb, hr, hg, hb, sels, cur_err);
     if ((flags & cEncodeBC1UseFullMSEEval) != 0)
-        return bc1FindSels4Fullerr(pixels, lr, lg, lb, hr, hg, hb, sels, cur_err);
-    return bc1FindSels4Check2(pixels, lr, lg, lb, hr, hg, hb, sels, cur_err);
+        return bc1FindSels4Fullerr(mode, pixels, lr, lg, lb, hr, hg, hb, sels, cur_err);
+    return bc1FindSels4Check2(mode, pixels, lr, lg, lb, hr, hg, hb, sels, cur_err);
 }
 
-fn bc1FindSels3Fullerr(use_black: bool, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32, force: ?*const [16]u8) u32 {
+fn bc1FindSels3Fullerr(mode: Bc1Approx, use_black: bool, pixels: *const [16][4]u8, lr: u32, lg: u32, lb: u32, hr: u32, hg: u32, hb: u32, sels: *[16]u8, cur_err: u32, force: ?*const [16]u8) u32 {
     var br: [4]u32 = undefined;
     var bg: [4]u32 = undefined;
     var bb: [4]u32 = undefined;
-    bc1GetBlockColors3(&br, &bg, &bb, lr, lg, lb, hr, hg, hb);
+    bc1GetBlockColors3(mode, &br, &bg, &bb, lr, lg, lb, hr, hg, hb);
 
     var total_err: u32 = 0;
 
@@ -1492,7 +1505,7 @@ fn bc1Encode3(dst: *[8]u8, lr: i32, lg: i32, lb: i32, hr: i32, hg: i32, hb: i32,
     dst[7] = @truncate(packed_sels >> 24);
 }
 
-fn try3ColorBlockUseBlack(pixels: *const [16][4]u8, flags: u32, cur_err: *u32, results: *Bc1Results, force: ?*const [16]u8) bool {
+fn try3ColorBlockUseBlack(tables: *const MatchTables, pixels: *const [16][4]u8, flags: u32, cur_err: *u32, results: *Bc1Results, force: ?*const [16]u8) bool {
     var total_r: i32 = 0;
     var total_g: i32 = 0;
     var total_b: i32 = 0;
@@ -1610,7 +1623,7 @@ fn try3ColorBlockUseBlack(pixels: *const [16][4]u8, flags: u32, cur_err: *u32, r
     var hb: i32 = @intCast(to5(pixels[high_c][2]));
 
     var trial_sels: [16]u8 = undefined;
-    var trial_err = bc1FindSels3Fullerr(true, pixels, @intCast(lr), @intCast(lg), @intCast(lb), @intCast(hr), @intCast(hg), @intCast(hb), &trial_sels, std.math.maxInt(u32), force);
+    var trial_err = bc1FindSels3Fullerr(tables.mode, true, pixels, @intCast(lr), @intCast(lg), @intCast(lb), @intCast(hr), @intCast(hg), @intCast(hb), &trial_sels, std.math.maxInt(u32), force);
 
     if (trial_err != 0) {
         const total_ls_passes: u32 = if ((flags & cEncodeBC1TwoLeastSquaresPasses) != 0) 2 else 1;
@@ -1625,13 +1638,13 @@ fn try3ColorBlockUseBlack(pixels: *const [16][4]u8, flags: u32, cur_err: *u32, r
             var hg2: i32 = undefined;
             var hb2: i32 = undefined;
             if (!computeLeastSquaresEndpoints3Sel(true, pixels, &trial_sels, &xl, &xh)) {
-                lr2 = @intCast(g_match5_half[@intCast(avg_r)].hi);
-                lg2 = @intCast(g_match6_half[@intCast(avg_g)].hi);
-                lb2 = @intCast(g_match5_half[@intCast(avg_b)].hi);
+                lr2 = @intCast(tables.match5_half[@intCast(avg_r)].hi);
+                lg2 = @intCast(tables.match6_half[@intCast(avg_g)].hi);
+                lb2 = @intCast(tables.match5_half[@intCast(avg_b)].hi);
 
-                hr2 = @intCast(g_match5_half[@intCast(avg_r)].lo);
-                hg2 = @intCast(g_match6_half[@intCast(avg_g)].lo);
-                hb2 = @intCast(g_match5_half[@intCast(avg_b)].lo);
+                hr2 = @intCast(tables.match5_half[@intCast(avg_r)].lo);
+                hg2 = @intCast(tables.match6_half[@intCast(avg_g)].lo);
+                hb2 = @intCast(tables.match5_half[@intCast(avg_b)].lo);
             } else {
                 preciseRound565(xl, xh, &hr2, &hg2, &hb2, &lr2, &lg2, &lb2);
             }
@@ -1640,7 +1653,7 @@ fn try3ColorBlockUseBlack(pixels: *const [16][4]u8, flags: u32, cur_err: *u32, r
                 break;
 
             var trial_sels2: [16]u8 = undefined;
-            const trial_err2 = bc1FindSels3Fullerr(true, pixels, @intCast(lr2), @intCast(lg2), @intCast(lb2), @intCast(hr2), @intCast(hg2), @intCast(hb2), &trial_sels2, trial_err, force);
+            const trial_err2 = bc1FindSels3Fullerr(tables.mode, true, pixels, @intCast(lr2), @intCast(lg2), @intCast(lb2), @intCast(hr2), @intCast(hg2), @intCast(hb2), &trial_sels2, trial_err, force);
 
             if (trial_err2 < trial_err) {
                 trial_err = trial_err2;
@@ -1674,6 +1687,7 @@ fn try3ColorBlockUseBlack(pixels: *const [16][4]u8, flags: u32, cur_err: *u32, r
 }
 
 fn try3ColorBlock(
+    tables: *const MatchTables,
     pixels: *const [16][4]u8,
     flags: u32,
     cur_err: *u32,
@@ -1707,7 +1721,7 @@ fn try3ColorBlock(
     var hb = hb_in;
 
     var trial_sels: [16]u8 = undefined;
-    var trial_err = bc1FindSels3Fullerr(false, pixels, @intCast(lr), @intCast(lg), @intCast(lb), @intCast(hr), @intCast(hg), @intCast(hb), &trial_sels, std.math.maxInt(u32), force);
+    var trial_err = bc1FindSels3Fullerr(tables.mode, false, pixels, @intCast(lr), @intCast(lg), @intCast(lb), @intCast(hr), @intCast(hg), @intCast(hb), &trial_sels, std.math.maxInt(u32), force);
 
     if (trial_err != 0) {
         const total_ls_passes: u32 = if ((flags & cEncodeBC1TwoLeastSquaresPasses) != 0) 2 else 1;
@@ -1722,13 +1736,13 @@ fn try3ColorBlock(
             var hg2: i32 = undefined;
             var hb2: i32 = undefined;
             if (!computeLeastSquaresEndpoints3Sel(false, pixels, &trial_sels, &xl, &xh)) {
-                lr2 = @intCast(g_match5_half[@intCast(avg_r)].hi);
-                lg2 = @intCast(g_match6_half[@intCast(avg_g)].hi);
-                lb2 = @intCast(g_match5_half[@intCast(avg_b)].hi);
+                lr2 = @intCast(tables.match5_half[@intCast(avg_r)].hi);
+                lg2 = @intCast(tables.match6_half[@intCast(avg_g)].hi);
+                lb2 = @intCast(tables.match5_half[@intCast(avg_b)].hi);
 
-                hr2 = @intCast(g_match5_half[@intCast(avg_r)].lo);
-                hg2 = @intCast(g_match6_half[@intCast(avg_g)].lo);
-                hb2 = @intCast(g_match5_half[@intCast(avg_b)].lo);
+                hr2 = @intCast(tables.match5_half[@intCast(avg_r)].lo);
+                hg2 = @intCast(tables.match6_half[@intCast(avg_g)].lo);
+                hb2 = @intCast(tables.match5_half[@intCast(avg_b)].lo);
             } else {
                 preciseRound565(xl, xh, &hr2, &hg2, &hb2, &lr2, &lg2, &lb2);
             }
@@ -1737,7 +1751,7 @@ fn try3ColorBlock(
                 break;
 
             var trial_sels2: [16]u8 = undefined;
-            const trial_err2 = bc1FindSels3Fullerr(false, pixels, @intCast(lr2), @intCast(lg2), @intCast(lb2), @intCast(hr2), @intCast(hg2), @intCast(hb2), &trial_sels2, trial_err, force);
+            const trial_err2 = bc1FindSels3Fullerr(tables.mode, false, pixels, @intCast(lr2), @intCast(lg2), @intCast(lb2), @intCast(hr2), @intCast(hg2), @intCast(hb2), &trial_sels2, trial_err, force);
 
             if (trial_err2 < trial_err) {
                 trial_err = trial_err2;
@@ -1815,13 +1829,13 @@ fn try3ColorBlock(
             var trial_hb: i32 = undefined;
 
             if (s == TOTAL_ORDER_3_0_16 or s == TOTAL_ORDER_3_1_16 or s == TOTAL_ORDER_3_2_16) {
-                trial_lr = @intCast(g_match5_half[@intCast(avg_r)].hi);
-                trial_lg = @intCast(g_match6_half[@intCast(avg_g)].hi);
-                trial_lb = @intCast(g_match5_half[@intCast(avg_b)].hi);
+                trial_lr = @intCast(tables.match5_half[@intCast(avg_r)].hi);
+                trial_lg = @intCast(tables.match6_half[@intCast(avg_g)].hi);
+                trial_lb = @intCast(tables.match5_half[@intCast(avg_b)].hi);
 
-                trial_hr = @intCast(g_match5_half[@intCast(avg_r)].lo);
-                trial_hg = @intCast(g_match6_half[@intCast(avg_g)].lo);
-                trial_hb = @intCast(g_match5_half[@intCast(avg_b)].lo);
+                trial_hr = @intCast(tables.match5_half[@intCast(avg_r)].lo);
+                trial_hg = @intCast(tables.match6_half[@intCast(avg_g)].lo);
+                trial_hb = @intCast(tables.match5_half[@intCast(avg_b)].lo);
             } else {
                 var xl: Vec3F = undefined;
                 var xh: Vec3F = undefined;
@@ -1831,7 +1845,7 @@ fn try3ColorBlock(
             }
 
             var trial_sels2: [16]u8 = undefined;
-            const trial_err2 = bc1FindSels3Fullerr(false, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels2, std.math.maxInt(u32), force);
+            const trial_err2 = bc1FindSels3Fullerr(tables.mode, false, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels2, std.math.maxInt(u32), force);
 
             if (trial_err2 < trial_err) {
                 trial_err = trial_err2;
@@ -1867,26 +1881,26 @@ fn try3ColorBlock(
     return false;
 }
 
-fn encodeBc1SolidBlockInto(dst: *[8]u8, fr: u32, fg: u32, fb: u32, allow_3color: bool) void {
+fn encodeBc1SolidBlockInto(tables: *const MatchTables, dst: *[8]u8, fr: u32, fg: u32, fb: u32, allow_3color: bool) void {
     var mask: u32 = 0xAA;
     var max16: i32 = -1;
     var min16: i32 = 0;
 
     if (allow_3color) {
-        const err4 = @as(u32, g_match5_equals1[fr].e) + g_match6_equals1[fg].e + g_match5_equals1[fb].e;
-        const err3 = @as(u32, g_match5_half[fr].e) + g_match6_half[fg].e + g_match5_half[fb].e;
+        const err4 = @as(u32, tables.match5_equals1[fr].e) + tables.match6_equals1[fg].e + tables.match5_equals1[fb].e;
+        const err3 = @as(u32, tables.match5_half[fr].e) + tables.match6_half[fg].e + tables.match5_half[fb].e;
 
         if (err3 < err4) {
-            max16 = (@as(i32, g_match5_half[fr].hi) << 11) | (@as(i32, g_match6_half[fg].hi) << 5) | g_match5_half[fb].hi;
-            min16 = (@as(i32, g_match5_half[fr].lo) << 11) | (@as(i32, g_match6_half[fg].lo) << 5) | g_match5_half[fb].lo;
+            max16 = (@as(i32, tables.match5_half[fr].hi) << 11) | (@as(i32, tables.match6_half[fg].hi) << 5) | tables.match5_half[fb].hi;
+            min16 = (@as(i32, tables.match5_half[fr].lo) << 11) | (@as(i32, tables.match6_half[fg].lo) << 5) | tables.match5_half[fb].lo;
 
             if (max16 > min16) std.mem.swap(i32, &max16, &min16);
         }
     }
 
     if (max16 == -1) {
-        max16 = (@as(i32, g_match5_equals1[fr].hi) << 11) | (@as(i32, g_match6_equals1[fg].hi) << 5) | g_match5_equals1[fb].hi;
-        min16 = (@as(i32, g_match5_equals1[fr].lo) << 11) | (@as(i32, g_match6_equals1[fg].lo) << 5) | g_match5_equals1[fb].lo;
+        max16 = (@as(i32, tables.match5_equals1[fr].hi) << 11) | (@as(i32, tables.match6_equals1[fg].hi) << 5) | tables.match5_equals1[fb].hi;
+        min16 = (@as(i32, tables.match5_equals1[fr].lo) << 11) | (@as(i32, tables.match6_equals1[fg].lo) << 5) | tables.match5_equals1[fb].lo;
 
         if (min16 == max16) {
             mask = 0;
@@ -2323,7 +2337,7 @@ const s_adjacent_voxels = [16][4]i8{
     .{ 0, 1, -1, 14 }, // 15
 };
 
-fn encodeBc1EndpointSearch(pixels: *const [16][4]u8, any_black_pixels: bool, flags: u32, results: *Bc1Results, cur_err_in: u32, force: ?*const [16]u8) void {
+fn encodeBc1EndpointSearch(mode: Bc1Approx, pixels: *const [16][4]u8, any_black_pixels: bool, flags: u32, results: *Bc1Results, cur_err_in: u32, force: ?*const [16]u8) void {
     var cur_err = cur_err_in;
     var prev_improvement_index: i32 = 0;
     var forbidden_direction: i32 = -1;
@@ -2357,9 +2371,9 @@ fn encodeBc1EndpointSearch(pixels: *const [16][4]u8, any_black_pixels: bool, fla
 
         var trial_err: u32 = undefined;
         if (results.three_color) {
-            trial_err = bc1FindSels3Fullerr(any_black_pixels and ((flags & cEncodeBC1Use3ColorBlocksForBlackPixels) != 0), pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels, cur_err, force);
+            trial_err = bc1FindSels3Fullerr(mode, any_black_pixels and ((flags & cEncodeBC1Use3ColorBlocksForBlackPixels) != 0), pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels, cur_err, force);
         } else {
-            trial_err = bc1FindSels4(flags, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels, cur_err, force);
+            trial_err = bc1FindSels4(mode, flags, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels, cur_err, force);
         }
 
         if (trial_err < cur_err) {
@@ -2471,15 +2485,15 @@ fn bc1LevelParams(level: u8, allow_3color: bool, transparent_black: bool, flags:
         flags.* |= threeColorFlags(allow_3color, transparent_black);
 }
 
-fn ensureInit() void {
-    // Reached once per block: the built case must not touch the lock.
-    if (!@atomicLoad(bool, &g_initialized, .acquire)) init(.ideal);
+fn activeTables() *const MatchTables {
+    // Keep one snapshot for the whole block, even if init changes the mode.
+    return g_active_tables.load(.acquire) orelse selectTables(null);
 }
 
 /// The low-level BC1 entry point: explicit flags, total orderings and
 /// optional forced selectors.
 pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_to_try: u32, total_orderings_to_try3: u32, force_selectors: ?*const [16]u8) [8]u8 {
-    ensureInit();
+    const tables = activeTables();
 
     // A BC1 selector is a 2-bit field. Upstream asserts this in its forced
     // selector path; a larger value would be truncated on write.
@@ -2499,7 +2513,7 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
     }
 
     if (j == 0) {
-        encodeBc1SolidBlockInto(&dst, fr, fg, fb, (flags & (cEncodeBC1Use3ColorBlocks | cEncodeBC1Use3ColorBlocksForBlackPixels)) != 0);
+        encodeBc1SolidBlockInto(tables, &dst, fr, fg, fb, (flags & (cEncodeBC1Use3ColorBlocks | cEncodeBC1Use3ColorBlocksForBlackPixels)) != 0);
         return dst;
     }
 
@@ -2572,7 +2586,7 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
         orig_hg = hg;
         orig_hb = hb;
 
-        bc1FindSels4Noerr(pixels, @intCast(lr), @intCast(lg), @intCast(lb), @intCast(hr), @intCast(hg), @intCast(hb), &sels, force_selectors);
+        bc1FindSels4Noerr(tables.mode, pixels, @intCast(lr), @intCast(lg), @intCast(lb), @intCast(hr), @intCast(hg), @intCast(hb), &sels, force_selectors);
 
         const total_ls_passes: u32 = if ((flags & cEncodeBC1TwoLeastSquaresPasses) != 0) 2 else 1;
         var ls_pass: u32 = 0;
@@ -2587,13 +2601,13 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
             var xl: Vec3F = undefined;
             var xh: Vec3F = undefined;
             if (!computeLeastSquaresEndpoints4Sel(pixels, &sels, &xl, &xh, total_r, total_g, total_b)) {
-                trial_lr = @intCast(g_match5_equals1[@intCast(avg_r)].hi);
-                trial_lg = @intCast(g_match6_equals1[@intCast(avg_g)].hi);
-                trial_lb = @intCast(g_match5_equals1[@intCast(avg_b)].hi);
+                trial_lr = @intCast(tables.match5_equals1[@intCast(avg_r)].hi);
+                trial_lg = @intCast(tables.match6_equals1[@intCast(avg_g)].hi);
+                trial_lb = @intCast(tables.match5_equals1[@intCast(avg_b)].hi);
 
-                trial_hr = @intCast(g_match5_equals1[@intCast(avg_r)].lo);
-                trial_hg = @intCast(g_match6_equals1[@intCast(avg_g)].lo);
-                trial_hb = @intCast(g_match5_equals1[@intCast(avg_b)].lo);
+                trial_hr = @intCast(tables.match5_equals1[@intCast(avg_r)].lo);
+                trial_hg = @intCast(tables.match6_equals1[@intCast(avg_g)].lo);
+                trial_hb = @intCast(tables.match5_equals1[@intCast(avg_b)].lo);
             } else {
                 preciseRound565(xl, xh, &trial_hr, &trial_hg, &trial_hb, &trial_lr, &trial_lg, &trial_lb);
             }
@@ -2601,7 +2615,7 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
             if (lr == trial_lr and lg == trial_lg and lb == trial_lb and hr == trial_hr and hg == trial_hg and hb == trial_hb)
                 break;
 
-            bc1FindSels4Noerr(pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &sels, force_selectors);
+            bc1FindSels4Noerr(tables.mode, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &sels, force_selectors);
 
             lr = trial_lr;
             lg = trial_lg;
@@ -2637,7 +2651,7 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
             const orig_round_hg = round_hg;
             const orig_round_hb = round_hb;
 
-            var round_err = bc1FindSels4(flags, pixels, @intCast(round_lr), @intCast(round_lg), @intCast(round_lb), @intCast(round_hr), @intCast(round_hg), @intCast(round_hb), &round_sels, std.math.maxInt(u32), force_selectors);
+            var round_err = bc1FindSels4(tables.mode, flags, pixels, @intCast(round_lr), @intCast(round_lg), @intCast(round_lb), @intCast(round_hr), @intCast(round_hg), @intCast(round_hb), &round_sels, std.math.maxInt(u32), force_selectors);
 
             const total_ls_passes: u32 = if ((flags & cEncodeBC1TwoLeastSquaresPasses) != 0) 2 else 1;
             var ls_pass: u32 = 0;
@@ -2652,13 +2666,13 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
                 var xl: Vec3F = undefined;
                 var xh: Vec3F = undefined;
                 if (!computeLeastSquaresEndpoints4Sel(pixels, &round_sels, &xl, &xh, total_r, total_g, total_b)) {
-                    trial_lr = @intCast(g_match5_equals1[@intCast(avg_r)].hi);
-                    trial_lg = @intCast(g_match6_equals1[@intCast(avg_g)].hi);
-                    trial_lb = @intCast(g_match5_equals1[@intCast(avg_b)].hi);
+                    trial_lr = @intCast(tables.match5_equals1[@intCast(avg_r)].hi);
+                    trial_lg = @intCast(tables.match6_equals1[@intCast(avg_g)].hi);
+                    trial_lb = @intCast(tables.match5_equals1[@intCast(avg_b)].hi);
 
-                    trial_hr = @intCast(g_match5_equals1[@intCast(avg_r)].lo);
-                    trial_hg = @intCast(g_match6_equals1[@intCast(avg_g)].lo);
-                    trial_hb = @intCast(g_match5_equals1[@intCast(avg_b)].lo);
+                    trial_hr = @intCast(tables.match5_equals1[@intCast(avg_r)].lo);
+                    trial_hg = @intCast(tables.match6_equals1[@intCast(avg_g)].lo);
+                    trial_hb = @intCast(tables.match5_equals1[@intCast(avg_b)].lo);
                 } else {
                     preciseRound565(xl, xh, &trial_hr, &trial_hg, &trial_hb, &trial_lr, &trial_lg, &trial_lb);
                 }
@@ -2667,7 +2681,7 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
                     break;
 
                 var trial_sels: [16]u8 = undefined;
-                const trial_err = bc1FindSels4(flags, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels, round_err, force_selectors);
+                const trial_err = bc1FindSels4(tables.mode, flags, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels, round_err, force_selectors);
 
                 if (trial_err < round_err) {
                     round_lr = trial_lr;
@@ -2773,13 +2787,13 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
                 var trial_hb: i32 = undefined;
 
                 if (s == TOTAL_ORDER_4_0_16 or s == TOTAL_ORDER_4_1_16 or s == TOTAL_ORDER_4_2_16 or s == TOTAL_ORDER_4_3_16) {
-                    trial_lr = @intCast(g_match5_equals1[@intCast(avg_r)].hi);
-                    trial_lg = @intCast(g_match6_equals1[@intCast(avg_g)].hi);
-                    trial_lb = @intCast(g_match5_equals1[@intCast(avg_b)].hi);
+                    trial_lr = @intCast(tables.match5_equals1[@intCast(avg_r)].hi);
+                    trial_lg = @intCast(tables.match6_equals1[@intCast(avg_g)].hi);
+                    trial_lb = @intCast(tables.match5_equals1[@intCast(avg_b)].hi);
 
-                    trial_hr = @intCast(g_match5_equals1[@intCast(avg_r)].lo);
-                    trial_hg = @intCast(g_match6_equals1[@intCast(avg_g)].lo);
-                    trial_hb = @intCast(g_match5_equals1[@intCast(avg_b)].lo);
+                    trial_hr = @intCast(tables.match5_equals1[@intCast(avg_r)].lo);
+                    trial_hg = @intCast(tables.match6_equals1[@intCast(avg_g)].lo);
+                    trial_hb = @intCast(tables.match5_equals1[@intCast(avg_b)].lo);
                 } else {
                     var xl: Vec3F = undefined;
                     var xh: Vec3F = undefined;
@@ -2789,7 +2803,7 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
                 }
 
                 var trial_sels: [16]u8 = undefined;
-                const trial_err = bc1FindSels4(flags, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels, cur_err, force_selectors);
+                const trial_err = bc1FindSels4(tables.mode, flags, pixels, @intCast(trial_lr), @intCast(trial_lg), @intCast(trial_lb), @intCast(trial_hr), @intCast(trial_hg), @intCast(trial_hb), &trial_sels, cur_err, force_selectors);
 
                 if (trial_err < cur_err) {
                     cur_err = trial_err;
@@ -2821,16 +2835,16 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
 
     if (((flags & (cEncodeBC1Use3ColorBlocks | cEncodeBC1Use3ColorBlocksForBlackPixels)) != 0) and cur_err != 0) {
         if ((flags & cEncodeBC1Use3ColorBlocks) != 0) {
-            _ = try3ColorBlock(pixels, flags, &cur_err, avg_r, avg_g, avg_b, orig_lr, orig_lg, orig_lb, orig_hr, orig_hg, orig_hb, total_r, total_g, total_b, total_orderings_to_try3, &results, force_selectors);
+            _ = try3ColorBlock(tables, pixels, flags, &cur_err, avg_r, avg_g, avg_b, orig_lr, orig_lg, orig_lb, orig_hr, orig_hg, orig_hb, total_r, total_g, total_b, total_orderings_to_try3, &results, force_selectors);
         }
 
         if (any_black_pixels and ((flags & cEncodeBC1Use3ColorBlocksForBlackPixels) != 0)) {
-            _ = try3ColorBlockUseBlack(pixels, flags, &cur_err, &results, force_selectors);
+            _ = try3ColorBlockUseBlack(tables, pixels, flags, &cur_err, &results, force_selectors);
         }
     }
 
     if ((flags & cEncodeBC1EndpointSearchRoundsMask) != 0 and cur_err != 0) {
-        encodeBc1EndpointSearch(pixels, any_black_pixels, flags, &results, cur_err, force_selectors);
+        encodeBc1EndpointSearch(tables.mode, pixels, any_black_pixels, flags, &results, cur_err, force_selectors);
     }
 
     if (results.three_color) {
@@ -2846,8 +2860,6 @@ pub fn encodeBc1LowLevel(pixels: *const [16][4]u8, flags: u32, total_orderings_t
 /// upstream's hidden exhaustive mode, kept for tests and training. Alpha is
 /// ignored.
 pub fn encodeBc1(level: u8, pixels: *const [16][4]u8, allow_3color: bool, transparent_black: bool) [8]u8 {
-    ensureInit();
-
     var flags: u32 = undefined;
     var total4: u32 = undefined;
     var total3: u32 = undefined;
@@ -2859,8 +2871,6 @@ pub fn encodeBc1(level: u8, pixels: *const [16][4]u8, allow_3color: bool, transp
 /// BC3 with the HQ BC4 encoder on alpha and the level-`level` BC1 encoder on
 /// RGB (upstream `encode_bc3_hq`).
 pub fn encodeBc3(level: u8, pixels: *const [16][4]u8, alpha_search_rad: u32, alpha_modes: u32) [16]u8 {
-    ensureInit();
-
     var alpha: [16]u8 = undefined;
     for (pixels, 0..) |pixel, i| alpha[i] = pixel[3];
 
@@ -2874,8 +2884,6 @@ pub fn encodeBc3(level: u8, pixels: *const [16][4]u8, alpha_search_rad: u32, alp
 
 /// BC3 with the fast BC4 encoder on alpha (upstream `encode_bc3`).
 pub fn encodeBc3Basic(level: u8, pixels: *const [16][4]u8) [16]u8 {
-    ensureInit();
-
     var alpha: [16]u8 = undefined;
     for (pixels, 0..) |pixel, i| alpha[i] = pixel[3];
 
@@ -2967,9 +2975,8 @@ test "BC3 matches the upstream HQ encoder" {
 /// Upstream `encode_bc1_solid_block`: encode one solid colour, possibly with
 /// the three-colour mode when it is cheaper.
 pub fn encodeBc1SolidBlock(r: u32, g: u32, b: u32, allow_3color: bool) [8]u8 {
-    ensureInit();
     var block: [8]u8 = undefined;
-    encodeBc1SolidBlockInto(&block, r, g, b, allow_3color);
+    encodeBc1SolidBlockInto(activeTables(), &block, r, g, b, allow_3color);
     return block;
 }
 
@@ -2981,7 +2988,6 @@ pub fn encodeBc1Force(
     transparent_black: bool,
     force_selectors: ?*const [16]u8,
 ) [8]u8 {
-    ensureInit();
     var flags: u32 = undefined;
     var total4: u32 = undefined;
     var total3: u32 = undefined;
@@ -2992,7 +2998,7 @@ pub fn encodeBc1Force(
 /// The fast BC5 encoder: two independently encoded BC4 channels
 /// (upstream `encode_bc5`).
 pub fn encodeBc5Basic(pixels: *const [16][4]u8, chan0: usize, chan1: usize) [16]u8 {
-    ensureInit();
+    _ = activeTables();
     std.debug.assert(chan0 < 4 and chan1 < 4);
     var first: [16]u8 = undefined;
     var second: [16]u8 = undefined;
@@ -3122,7 +3128,6 @@ pub fn encodeBc3WithFlags(
     flags_in: u32,
     total_orderings_to_try: u32,
 ) [16]u8 {
-    ensureInit();
     const flags = flags_in & ~(cEncodeBC1Use3ColorBlocksForBlackPixels | cEncodeBC1Use3ColorBlocks);
 
     var alpha: [16]u8 = undefined;
@@ -3287,7 +3292,7 @@ test "the wrappers match the upstream entry points" {
 
 fn encodeBc1SolidBlockIntoResult(r: u32, g: u32, b: u32, allow_3color: bool) [8]u8 {
     var block: [8]u8 = undefined;
-    encodeBc1SolidBlockInto(&block, r, g, b, allow_3color);
+    encodeBc1SolidBlockInto(activeTables(), &block, r, g, b, allow_3color);
     return block;
 }
 
@@ -3315,20 +3320,82 @@ test "basic BC3 matches the upstream fast-alpha encoder" {
     }
 }
 
-test "an encoder called before init builds the ideal tables itself" {
-    // Upstream asserts that init ran and would read zeroed tables otherwise,
-    // which is not worth reproducing. The documented behaviour is a build with
-    // the ideal approximation, and the encoder retries the table build only
-    // while nothing has been initialised.
-    var pixels: [16][4]u8 = undefined;
-    for (&pixels, 0..) |*p, i| p.* = .{ @intCast(i * 17), @intCast(255 - i * 13), @intCast((i * 37) % 256), 255 };
+test "an encoder called before init selects the ideal tables itself" {
+    const pixels: [16][4]u8 = @splat(.{ 11, 0, 0, 255 });
 
     init(.ideal);
     const expected = encodeBc1(18, &pixels, false, false);
-
-    g_initialized = false;
     defer init(.ideal);
+
+    // This colour selects different endpoints with NVIDIA's approximation.
+    // Leave both sets cached and clear the selection to exercise lazy init.
+    init(.nvidia);
+    const stale = encodeBc1(18, &pixels, false, false);
+    try std.testing.expect(!std.mem.eql(u8, &expected, &stale));
+    g_active_tables.store(null, .monotonic);
     try std.testing.expectEqualSlices(u8, &expected, &encodeBc1(18, &pixels, false, false));
+    try std.testing.expectEqual(Bc1Approx.ideal, activeTables().mode);
+}
+
+test "changing the BC1 approximation preserves the tables an encoder has acquired" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+
+    const Probe = struct {
+        fn read() void {
+            for (0..4096) |i| {
+                std.mem.doNotOptimizeAway(encodeBc1SolidBlock(@intCast(i % 256), 103, 187, true));
+            }
+        }
+    };
+    init(.ideal);
+    defer init(.ideal);
+    const ideal = activeTables();
+    const expected = ideal.match5_equals1;
+    const reader = try std.Thread.spawn(.{}, Probe.read, .{});
+    init(.nvidia);
+    reader.join();
+    try std.testing.expectEqual(Bc1Approx.nvidia, activeTables().mode);
+    try std.testing.expectEqualSlices(MatchEntry, &expected, &ideal.match5_equals1);
+}
+
+test "BC1 blocks use a complete approximation while the mode changes" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+
+    const Probe = struct {
+        fn blocks() [65][8]u8 {
+            var output: [65][8]u8 = undefined;
+            for (output[0..64], 0..) |*block, i| {
+                block.* = encodeBc1SolidBlock(@intCast(i * 4), 72, 139, true);
+            }
+            const pixels = fixtureBlock(@embedFile("bc7e/fixtures/mixed_128x64.rgba"), 128, 10, 5);
+            output[64] = encodeBc1(10, &pixels, true, true);
+            return output;
+        }
+
+        fn changeMode(start: *std.Io.Event) void {
+            start.waitUncancelable(std.testing.io);
+            for (0..4) |_| {
+                init(.nvidia);
+                init(.ideal);
+            }
+        }
+    };
+
+    init(.nvidia);
+    const nvidia = Probe.blocks();
+    init(.ideal);
+    const ideal = Probe.blocks();
+    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&ideal), std.mem.asBytes(&nvidia)));
+
+    var start: std.Io.Event = .unset;
+    const writer = try std.Thread.spawn(.{}, Probe.changeMode, .{&start});
+    defer writer.join();
+    start.set(std.testing.io);
+    for (0..128) |_| {
+        for (Probe.blocks(), ideal, nvidia) |actual, a, b| {
+            try std.testing.expect(std.mem.eql(u8, &actual, &a) or std.mem.eql(u8, &actual, &b));
+        }
+    }
 }
 
 test "a BC3 block stores its alpha half first" {

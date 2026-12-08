@@ -92,6 +92,12 @@ if [ -e "$work/l20.dds" ]; then
 fi
 
 check encode-mips 0 stdout "level(s)" --mips --srgb "$png" -o "$work/mips.dds"
+check rdo-bc5-component-count 0 stderr '^rdo: level 0: modified [0-9]*/4 block components' \
+    --mips --pixel-format bc5 --rdo-lambda 1 --rdo-debug "$png" -o "$work/rdo-bc5.dds"
+if ! grep -q '^rdo: total: modified [0-9]*/8 block components' "$work/rdo-bc5-component-count.err"; then
+    echo "FAIL rdo-bc5-component-count: wrong total component count"
+    fail=$((fail + 1))
+fi
 check encode-ktx2 0 stdout "level(s)" "$png" -o "$work/one.ktx2"
 check encode-bc1-flags 0 stdout "level(s)" --pixel-format bc1 --bc1-level 19 \
     --bc1-3color --bc1-transparent-black "$png" -o "$work/bc1.dds"
@@ -123,7 +129,8 @@ check bad-bc4-channel 2 stderr "BadBc45Channel" --bc4-channel 4 "$png"
 # picture was unreadable.
 check bad-png 4 stderr "cannot decode $work/not-a-png.png: NotPng" "$work/not-a-png.png"
 mkdir -p "$work/a-directory"
-check input-is-directory 3 stderr "cannot read $work/a-directory" "$work/a-directory" -o "$work/dir.dds"
+check input-is-directory 3 stderr "cannot read $work/a-directory: IsDir" "$work/a-directory" -o "$work/dir.dds"
+check sweep-list-is-directory 3 stderr "cannot read $work/a-directory: IsDir" --sweep "$work/a-directory"
 check output-is-directory 5 stderr "cannot write $work/a-directory: IsDir" "$png" -o "$work/a-directory"
 check unpack-is-directory 5 stderr "cannot write $work/a-directory: IsDir" "$png" -o "$work/dir2.dds" \
     --unpack "$work/a-directory"
@@ -188,8 +195,10 @@ check encode-bc4-fast 0 stdout "level(s)" --pixel-format bc4 --bc45-hq off \
     "$png" -o "$work/bc4fast.dds"
 check encode-bc4-radius 0 stdout "level(s)" --pixel-format bc4 --bc45-radius 9 \
     "$png" -o "$work/bc4r9.dds"
-check encode-scalar-mode6 0 stdout "level(s)" --bc7-encoder scalar --scalar-mode6-only \
-    "$png" -o "$work/scalar-m6.dds"
+# The unrestricted scalar encode uses mode 1 on this fixture. Forcing mode 6
+# must select it for all 512 blocks in the encoded payload.
+check encode-scalar-mode6 0 stdout '^  bc7 modes 0:0 1:0 2:0 3:0 4:0 5:0 6:512 7:0$' \
+    --bc7-encoder scalar --scalar-mode6-only --report - "$mixed" -o "$work/scalar-m6.dds"
 check bad-bc45-hq 2 stderr "BadBc45Hq" --bc45-hq maybe "$png"
 check bad-bc45-modes 2 stderr "BadBc45Modes" --bc45-modes 7 "$png"
 check bad-bc45-radius 2 stderr "BadBc45Radius" --bc45-radius 33 "$png"
@@ -256,8 +265,7 @@ if ! grep -q "psnr" "$work/report.txt"; then
     echo "FAIL report-file: the report has no psnr line"
     fail=$((fail + 1))
 fi
-# A format that carries fewer channels reports only the ones it carries: a
-# row for a channel it lacks would compare the source with decoded zeros.
+# Report numbers only for channels stored by the format.
 row_is() {
     # row_is FILE ROW -|number
     if [ "$3" = "-" ]; then
@@ -266,7 +274,7 @@ row_is() {
         awk -v row="$2" '$1 == row && $2 != "-" { found = 1 } END { exit !found }' "$1"
     fi
 }
-for spec in "bc4:g:-" "bc4:rgb:-" "bc4:r:number" "bc5:g:number" "bc5:b:-" "bc7:g:number"; do
+for spec in "bc1:a:-" "bc1:rgba:-" "bc4:g:-" "bc4:rgb:-" "bc4:r:number" "bc5:g:number" "bc5:b:-" "bc7:g:number"; do
     fmt=${spec%%:*}
     rest=${spec#*:}
     row=${rest%%:*}
@@ -278,6 +286,8 @@ for spec in "bc4:g:-" "bc4:rgb:-" "bc4:r:number" "bc5:g:number" "bc5:b:-" "bc7:g
         fail=$((fail + 1))
     fi
 done
+check report-bc1-punch-through-alpha 0 stdout '^  a  *[0-9]' --pixel-format bc1 --bc1-3color \
+    "$png" -o "$work/channels-bc1-alpha.dds" --report -
 
 if ! grep -q "bc7 modes" "$work/report.txt"; then
     echo "FAIL report-file: a BC7 run's report has no mode histogram"
@@ -304,56 +314,49 @@ fi
 printf '%s\n%s\n' "$png" "$mixed" >"$work/sweep-two.txt"
 "$tool" --preset ultrafast --sweep "$work/sweep-two.txt" --report "$work/sweep-two.csv" >/dev/null
 if ! awk -F, '
-    NR == 1 { next }
+    NR == 1 {
+        if (NF != 7 || $1 != "lambda") bad = 1
+        next
+    }
     {
-        sr = 0; sp = 0; n = 0
-        for (i = 4; i <= NF; i += 2) { sr += $i; sp += $(i + 1); n++ }
-        if (n < 2) { bad = 1 }
-        e1 = $2 - sr / n; if (e1 < 0) e1 = -e1
-        e2 = $3 - sp / n; if (e2 < 0) e2 = -e2
+        if (NF != 7) bad = 1
+        for (i = 1; i <= NF; i++) {
+            if ($i !~ /^[0-9]+[.][0-9]+$/) bad = 1
+        }
+        e1 = $2 - ($4 + $6) / 2; if (e1 < 0) e1 = -e1
+        e2 = $3 - ($5 + $7) / 2; if (e2 < 0) e2 = -e2
         if (e1 > 0.000001 || e2 > 0.000001) { bad = 1 }
     }
-    END { exit bad }
+    END { exit (NR != 16 || bad) }
 ' "$work/sweep-two.csv"; then
-    echo "FAIL sweep-averages: an average column is not the mean of its pictures"
+    echo "FAIL sweep-averages: expected fifteen numeric rows with two pictures and matching averages"
     fail=$((fail + 1))
 fi
-# A mask applied to a format that stores no alpha changes nothing, so the run
-# says so instead of only printing that it covered the region.
-"$tool" --pixel-format bc4 --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert1.dds" \
-    >/dev/null 2>"$work/inert1.err" || true
-if ! grep -q "no effect on bc4" "$work/inert1.err"; then
-    echo "FAIL alpha-inert-bc4: no warning for a mask on a format without alpha"
-    fail=$((fail + 1))
-fi
-"$tool" --pixel-format bc7 --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert2.dds" \
-    >/dev/null 2>"$work/inert2.err" || true
-if grep -q "has no effect" "$work/inert2.err"; then
+# BC4 reads red by default, so this mask leaves the encoded channel alone.
+# The tool warns in addition to reporting the area that the mask covered.
+check alpha-inert-bc4 0 stderr "no effect on bc4" --pixel-format bc4 \
+    --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert1.dds"
+check alpha-carried-bc7 0 stdout "level(s)" --pixel-format bc7 \
+    --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert2.dds"
+if grep -q "has no effect" "$work/alpha-carried-bc7.err"; then
     echo "FAIL alpha-carried-bc7: a warning for a format that stores alpha"
     fail=$((fail + 1))
 fi
-"$tool" --pixel-format bc1 --bc1-3color --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert3.dds" \
-    >/dev/null 2>"$work/inert3.err" || true
-if grep -q "has no effect" "$work/inert3.err"; then
+check alpha-carried-bc1-3color 0 stdout "level(s)" --pixel-format bc1 --bc1-3color \
+    --alpha-from "$work/alpha-mask.png" "$png" -o "$work/inert3.dds"
+if grep -q "has no effect" "$work/alpha-carried-bc1-3color.err"; then
     echo "FAIL alpha-carried-bc1-3color: a warning although the flag uses alpha"
     fail=$((fail + 1))
 fi
 # RDO scores BC4 on red and BC5 on red and green whatever the block stores, so
 # a run that stores other channels warns. The bytes are upstream's, unchanged.
-"$tool" --pixel-format bc4 --bc4-channel 2 --rdo-lambda 1 "$png" -o "$work/score1.dds" \
-    >"$work/score1.out" 2>"$work/score1.err" || true
-if ! grep -q "RDO scores BC4 on red" "$work/score1.err"; then
-    echo "FAIL rdo-unscored-channel: no warning for --bc4-channel 2 with a lambda"
-    fail=$((fail + 1))
-fi
-"$tool" --pixel-format bc5 --bc5-channels 2,3 --rdo-lambda 1 "$png" -o "$work/score2.dds" \
-    >/dev/null 2>"$work/score2.err" || true
-if ! grep -q "RDO scores BC4 on red" "$work/score2.err"; then
-    echo "FAIL rdo-unscored-channel-bc5: no warning for --bc5-channels 2,3 with a lambda"
-    fail=$((fail + 1))
-fi
-"$tool" --pixel-format bc4 --rdo-lambda 1 "$png" -o "$work/score3.dds" >/dev/null 2>"$work/score3.err" || true
-if grep -q "RDO scores BC4" "$work/score3.err"; then
+check rdo-unscored-channel 0 stderr "RDO scores BC4 on red" --pixel-format bc4 \
+    --bc4-channel 2 --rdo-lambda 1 "$png" -o "$work/score1.dds"
+check rdo-unscored-channel-bc5 0 stderr "RDO scores BC4 on red and BC5 on red and green" \
+    --pixel-format bc5 --bc5-channels 2,3 --rdo-lambda 1 "$png" -o "$work/score2.dds"
+check rdo-scored-channel 0 stdout "level(s)" --pixel-format bc4 \
+    --rdo-lambda 1 "$png" -o "$work/score3.dds"
+if grep -q "RDO scores BC4" "$work/rdo-scored-channel.err"; then
     echo "FAIL rdo-scored-channel: a warning for the channel the pass scores"
     fail=$((fail + 1))
 fi
@@ -402,24 +405,30 @@ fi
 # Concurrent runs share one row file, which is how a batch encodes: the row
 # append is a critical section under an exclusive lock, so four runs produce
 # four rows, one per lambda, none overwritten or torn.
-rm -f "$work/parallel.csv"
-for lambda in 0.25 0.5 0.75 1.5; do
+parallel_lambdas='0.25 0.5 0.75 1.5'
+for lambda in $parallel_lambdas; do
+    "$tool" "$png" -o "$work/reference-$lambda.dds" --csv - --rdo-lambda "$lambda"
+done >"$work/parallel-expected.csv" 2>"$work/parallel-reference.err"
+LC_ALL=C sort "$work/parallel-expected.csv" >"$work/parallel-expected.sorted"
+
+parallel_pids=
+for lambda in $parallel_lambdas; do
     "$tool" "$png" -o "$work/parallel-$lambda.dds" --csv "$work/parallel.csv" \
         --rdo-lambda "$lambda" >/dev/null &
+    parallel_pids="$parallel_pids $!"
 done
-wait
-rows=$(wc -l <"$work/parallel.csv")
-if [ "$rows" -ne 4 ]; then
-    echo "FAIL csv-concurrent: $rows rows after four runs, wanted 4"
-    fail=$((fail + 1))
-fi
-for lambda in 0.25 0.5 0.75 1.5; do
-    count=$(grep -c "^$lambda" "$work/parallel.csv" || true)
-    if [ "$count" -ne 1 ]; then
-        echo "FAIL csv-concurrent: lambda $lambda appears $count times, wanted 1"
+for pid in $parallel_pids; do
+    if ! wait "$pid"; then
+        echo "FAIL csv-concurrent: writer $pid failed"
         fail=$((fail + 1))
     fi
 done
+if [ ! -f "$work/parallel.csv" ] || [ "$(wc -l <"$work/parallel.csv")" -ne 4 ] ||
+    ! LC_ALL=C sort "$work/parallel.csv" >"$work/parallel.sorted" ||
+    ! cmp -s "$work/parallel-expected.sorted" "$work/parallel.sorted"; then
+    echo "FAIL csv-concurrent: expected four complete rows matching the serial runs"
+    fail=$((fail + 1))
+fi
 check csv-equals-output 2 stderr "CsvIsOutput" "$png" -o "$work/csv3.dds" --csv "$work/csv3.dds"
 
 # The measurement writers must not be able to destroy a file the run reads or
@@ -456,14 +465,34 @@ printf '%s\n' "$png" >"$work/sweep-one.txt"
     --csv "$work/single.csv" "$png" -o "$work/single.dds" >/dev/null
 "$tool" --preset ultrafast --perceptual --sweep "$work/sweep-one.txt" \
     --report "$work/sweep-one.csv" >/dev/null
-single_row=$(awk -F, '$1 == "1.000000" { print $2 "," $3 }' "$work/single.csv")
-sweep_row=$(awk -F, '$1 == "1.000000" { print $4 "," $5 }' "$work/sweep-one.csv")
-if [ "$single_row" != "$sweep_row" ]; then
+single_row=$(awk -F, 'NF == 3 && $1 == "1.000000" { print $2 "," $3 }' "$work/single.csv")
+sweep_row=$(awk -F, 'NF == 5 && $1 == "1.000000" { print $4 "," $5 }' "$work/sweep-one.csv")
+if [ "$single_row" != "$sweep_row" ] ||
+    ! printf '%s\n' "$single_row" | awk -F, '
+        NF == 2 && $1 ~ /^[0-9]+[.][0-9]+$/ && $2 ~ /^[0-9]+[.][0-9]+$/ { valid++ }
+        END { exit (NR != 1 || valid != 1) }
+    '; then
     echo "FAIL sweep-matches-single: single '$single_row' sweep '$sweep_row'"
     fail=$((fail + 1))
 else
     echo "OK   sweep-matches-single"
 fi
+
+# This RGB fixture has constant opaque alpha and varying red and green.
+# Encoding its alpha in either BC4 or both BC5 slots is exact.
+opaque_png=src/png/fixtures/rgb8_4x3.png
+check bc4-report-source 0 stdout '^0\.000000,[^,]*,inf$' --pixel-format bc4 --bc4-channel 3 \
+    "$opaque_png" -o "$work/bc4-source.dds" --report - --csv -
+check bc5-report-source 0 stdout 'bc7enc report' --pixel-format bc5 --bc5-channels 3,3 \
+    "$opaque_png" -o "$work/bc5-source.dds" --report -
+if ! awk '$1 == "r" && $4 == "inf" { exact = 1 } END { exit !exact }' "$work/bc4-report-source.out" ||
+    ! awk '($1 == "r" || $1 == "g") && $4 == "inf" { exact++ } END { exit exact != 2 }' "$work/bc5-report-source.out"; then
+    echo "FAIL report-source: a decoded slot differs from the exact source channel"
+    fail=$((fail + 1))
+fi
+printf '%s\n' "$opaque_png" >"$work/sweep-source.txt"
+check sweep-source 0 stdout '^1\.000000,[^,]*,inf,[^,]*,inf$' \
+    --pixel-format bc4 --bc4-channel 3 --sweep "$work/sweep-source.txt"
 
 # A valid path longer than a small status buffer must not turn success into
 # an error after the file is already written.
@@ -632,12 +661,78 @@ if [ -c /dev/full ]; then
 else
     echo "SKIP output-dev-full: /dev/full is not a character device"
 fi
+write_only="$work/write-only.dds"
+printf 'previous output\n' >"$write_only"
+chmod 0200 "$write_only"
+if [ -w "$write_only" ] && [ ! -r "$write_only" ]; then
+    fail_before_write_only=$fail
+    check output-write-only 0 stdout "level(s)" --mips --srgb "$png" -o "$write_only"
+    if [ "$fail" -eq "$fail_before_write_only" ]; then
+        if [ ! -w "$write_only" ] || [ -r "$write_only" ]; then
+            echo "FAIL output-write-only: write-only permissions changed"
+            fail=$((fail + 1))
+        fi
+        chmod u+r "$write_only"
+        if ! cmp -s "$work/mips.dds" "$write_only"; then
+            echo "FAIL output-write-only: the container bytes differ"
+            fail=$((fail + 1))
+        fi
+    fi
+else
+    echo "SKIP output-write-only: write-only permissions are not enforced"
+fi
+if [ "$(uname -s)" = Linux ]; then
+    printf '%s\n' "$png" >"$work/write-limit.list"
+    status=0
+    message=$(
+        trap '' XFSZ
+        ulimit -f 0
+        "$tool" --sweep "$work/write-limit.list" --report "$work/write-limit.csv" 2>&1
+    ) || status=$?
+    if [ "$status" -eq 5 ] && [ "$message" = "bc7enc: cannot write $work/write-limit.csv: FileTooBig" ]; then
+        echo "OK   sweep-write-limit"
+    else
+        echo "FAIL sweep-write-limit: exit $status, $message"
+        fail=$((fail + 1))
+    fi
+fi
+
+# A read-only descriptor lets the tool start and makes its stdout write fail.
+check_unwritable_stdout() {
+    name=$1
+    shift
+    status=0
+    "$tool" "$@" 1<"$png" 2>"$work/$name.err" || status=$?
+    if [ "$status" -ne 5 ]; then
+        echo "FAIL $name: exit $status, wanted 5"
+        fail=$((fail + 1))
+    elif ! grep -q "cannot write stdout" "$work/$name.err"; then
+        echo "FAIL $name: stdout write error not reported on stderr"
+        fail=$((fail + 1))
+    else
+        echo "OK   $name"
+    fi
+}
+check_unwritable_stdout report-stdout-unwritable \
+    "$png" -o "$work/full-report.dds" --report -
+check_unwritable_stdout csv-stdout-unwritable \
+    "$png" -o "$work/full-csv.dds" --csv -
+check_unwritable_stdout sweep-stdout-unwritable \
+    --preset ultrafast --sweep "$work/sweep-list.txt"
+check_unwritable_stdout sweep-report-stdout-unwritable \
+    --preset ultrafast --sweep "$work/sweep-list.txt" --report -
+
 if command -v mkfifo >/dev/null 2>&1; then
     rm -f "$work/out.fifo"
     if mkfifo "$work/out.fifo" 2>/dev/null; then
         cat "$work/out.fifo" >"$work/fifo.dds" &
         fifo_reader=$!
+        fail_before_fifo=$fail
         check output-fifo 0 stdout "level(s)" "$png" -o "$work/out.fifo"
+        if [ "$fail" -ne "$fail_before_fifo" ]; then
+            # The encoder may have exited before opening the pipe for writing.
+            kill "$fifo_reader" 2>/dev/null || true
+        fi
         wait "$fifo_reader" || true
         if [ ! -s "$work/fifo.dds" ]; then
             echo "FAIL output-fifo: the reader received nothing"

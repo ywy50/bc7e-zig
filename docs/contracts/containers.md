@@ -93,17 +93,37 @@ third-party reader has seen a single-texel axis.
 ## Writing a file
 
 The tool creates an output, checks that it is not the input, the alpha mask or
-another output already opened, and only then writes. A regular file is not
-truncated in place. The container is written to a temporary file in the same
-directory, read back, and kept only when the header parser and the encoded
-levels agree; one rename then replaces the destination. A failed check or a
-failed write leaves the previous file as it was. A symlink is written through
-the handle opened for the alias check, so the target is updated and the link
-itself stays; a rename of the link path would replace the link. A character
-device, FIFO or socket has no rename either: the same check runs first, then
-the bytes are written to the open file, so `-o /dev/null` and `-o fifo` still
-receive the container and `/dev/full` reports the write failure it actually
-has. A failed write names the path and exits 5.
+another output already opened, and only then writes. For a regular destination
+entry, the tool writes the container to a temporary file in the same directory
+and reads it back in 64 KiB chunks to verify every byte. After the header parser
+checks the verified bytes against the encoded levels, the tool syncs the staged
+file and checks the destination again in the directory used by the rename,
+without following a substituted symlink.
+It reports `OutputChanged` if the path now names a different file or a
+non-regular entry. If the path is gone, a no-replace rename atomically claims
+the vacant name and reports `OutputChanged` if another process claims it first.
+A failed check, write, or sync leaves the previous file in place. On
+POSIX, the container data is staged and published with read and write mode
+bits limited to the destination's, subject to the process umask. If the owner
+needs read permission to open the verification handle, the tool grants it on
+the empty staging file and restores the original mode before writing data.
+
+A symlink is written through the handle opened for the alias check after the
+container is validated in memory, so the target is updated and the link itself
+stays. For a regular target, an exclusive file lock covers truncation, the
+write, and any rollback of a short write so concurrent runs that reach the same
+target through different links cannot mix their bytes. If the filesystem reports
+`FileLocksUnsupported`, the tool warns and proceeds. Other lock errors fail
+before truncation.
+The tool writes character devices, FIFOs and sockets through their open
+handles after validating the container. `-o /dev/null` and `-o fifo` receive
+the container, and `/dev/full` reports its write failure. A failed write names
+the path and exits 5.
+
+For an 8192x8192 BC4 DDS with one level, the 64 KiB read buffer replaces a copy
+of the 32 MiB payload and its header. On a solid-color PNG, median peak
+resident memory fell from 355 MiB to 325 MiB over three single-threaded
+ReleaseFast runs on Linux. The output bytes matched.
 
 ## What a reader may rely on
 
@@ -129,10 +149,10 @@ block that precedes the DFD or runs past the file, a DFD that overlaps the level
 index or runs past the file, a DFD whose own size disagrees with the header's,
 a DFD whose length or shape does not describe the format `vkFormat` names, and
 a format they have no block to read. They do not read the individual level
-index entries, so a caller that reads a level checks that entry's offset and
-length itself — `psnr` requires the offset to start after the metadata the
-header declares and to be 8-byte aligned, as the KTX2 spec requires — and they
-do not verify level payloads.
+index entries or verify level payloads. `psnr` checks the entry's offset and
+length before reading a level. The offset must start after the declared
+metadata and align to the format's block size (8 bytes for BC1/BC4, 16 bytes
+for BC3/BC5/BC7).
 
 ## Validation
 

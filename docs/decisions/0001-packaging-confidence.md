@@ -3,7 +3,7 @@ kind: decision
 status: Decided
 ---
 
-# 0001: Tarballs only
+# 0001: Distribute releases as archives
 
 **Kind:** `decision`
 
@@ -22,11 +22,11 @@ RPM packages, an Arch package, a macOS app, or all of them?
 
 ## Decision
 
-Option 1: static archives with `.sha256` files, not distro packages. Which
-systems a release covers, and that the archives are cross-compiled, is
-[decision 0009](0009-release-targets.md). The workflow attests build
-provenance when the repository is public; a private repository's release does
-not depend on one ([releasing](../cookbook/releasing.md)).
+Option 1: static binary archives with `.sha256` files.
+[Decision 0009](0009-release-targets.md) replaces the original two-target
+plan and specifies the archive formats, targets and build process. The
+workflow attests build provenance for public repositories
+([releasing](../cookbook/releasing.md)).
 
 ## Reasons
 
@@ -44,9 +44,6 @@ A user who wants `apt install bc7enc` must package it themselves. Adding
 packages later is additive and does not invalidate existing tags.
 
 ## Reopens if
-
-Which systems the archives cover is no longer this record's:
-[decision 0009](0009-release-targets.md) widened it to five, cross-compiled.
 
 The tool grows runtime data, a desktop entry, or a second binary that must be
 installed together.

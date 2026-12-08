@@ -27,8 +27,7 @@ Build with optimisation, as a release does:
 zig build -Doptimize=ReleaseSafe
 ```
 
-Run the formatter check the way CI does (`zig build fmt` is that check), then
-format the same paths:
+Run CI's Zig formatting and AST checks, then format the same paths if needed.
 
 ```bash
 zig build fmt

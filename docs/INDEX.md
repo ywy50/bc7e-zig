@@ -99,7 +99,7 @@ Each fact has one home. Elsewhere, link there.
 | [`cookbook/benchmarking.md`](cookbook/benchmarking.md) | `cookbook` | Build the upstream reference, encode, compare, measure |
 | [`cookbook/releasing.md`](cookbook/releasing.md) | `cookbook` | Cut and check a release |
 | [`decisions/README.md`](decisions/README.md) | `index` | The decision records, in numerical order |
-| [`decisions/0001-packaging-confidence.md`](decisions/0001-packaging-confidence.md) | `decision` | Tarballs only, not distro packages |
+| [`decisions/0001-packaging-confidence.md`](decisions/0001-packaging-confidence.md) | `decision` | Release packaging as binary archives |
 | [`decisions/0002-scalar-port-first.md`](decisions/0002-scalar-port-first.md) | `decision` | Scalar-per-block port before SIMD lanes |
 | [`decisions/0003-exactness-target.md`](decisions/0003-exactness-target.md) | `decision` | Exactness is measured against scalar/SSE2, not AVX2 |
 | [`decisions/0004-tool-inputs-containers.md`](decisions/0004-tool-inputs-containers.md) | `decision` | PNG in; DDS (DX10) and KTX2 out; opt-in linear-light mips |

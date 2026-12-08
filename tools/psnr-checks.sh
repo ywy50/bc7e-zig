@@ -88,9 +88,19 @@ check mip-level-ktx2 0 stdout "rgb=" --format bc7 --level 1 "$work/level1.rgba" 
 check raw-payload 0 stdout "rgb=" --format bc7 "$raw" 128 64 "$work/payload.bin"
 dd if=/dev/zero of="$work/invalid.bin" bs=8192 count=1 2>/dev/null
 check invalid-bc7-block 2 stderr "invalid BC7 block" --format bc7 "$raw" 128 64 "$work/invalid.bin"
-check bc1-rgba-ktx2 0 stdout "psnr=" --format bc1 --channel rgba "$raw" 128 64 "$work/bc1ra.ktx2"
-check bc4-default-channels 0 stdout "channels=r" --format bc4 "$raw" 128 64 "$work/bc4.dds"
-check bc5-default-channels 0 stdout "channels=rg" --format bc5 "$raw" 128 64 "$work/bc5.dds"
+check bc1-rgba-ktx2 0 stdout " channels=rgba max=" --format bc1 --channel rgba "$raw" 128 64 "$work/bc1ra.ktx2"
+for spec in bc4:r bc5:rg; do
+    format=${spec%:*}
+    channels=${spec#*:}
+    check "$format-default-channels" 0 stdout " channels=$channels max=" \
+        --format "$format" "$raw" 128 64 "$work/$format.dds"
+    "$psnr" --format "$format" --channel "$channels" "$raw" 128 64 "$work/$format.dds" \
+        >"$work/$format-explicit.out"
+    if ! cmp -s "$work/$format-default-channels.out" "$work/$format-explicit.out"; then
+        echo "FAIL $format-default-channels: default score differs from --channel $channels"
+        fail=$((fail + 1))
+    fi
+done
 
 check level-out-of-range 2 stderr "LevelOutOfRange" --format bc7 --level 9 "$work/level1.rgba" 64 32 "$work/one.dds"
 check level-dimension-mismatch 2 stderr "DimensionMismatch" --format bc7 --level 1 "$raw" 128 64 "$work/mips.dds"

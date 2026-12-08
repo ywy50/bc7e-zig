@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.12"
 # dependencies = ["PyOpenGL==3.1.10", "numpy==2.5.5", "pillow==13.0.0", "texture2ddecoder==1.0.6"]
 # ///
 """Decode a DDS the tool wrote with decoders that are not the tool's own.
@@ -28,8 +28,9 @@ precision to the decoder: the tool's decode is upstream's, which truncates,
 and a card rounds an approximation of its own — on a Radeon RX 7900 XTX a BC4
 value of 191.857 reads 193 where the tool reads 191. A wrong block is tens of
 levels away, not two.
-The GPU decode needs a headless OpenGL context (EGL); --no-gpu skips it, and
-the script says so rather than passing silently.
+The GPU decode needs a headless OpenGL context (EGL). The script reports a
+skip on --no-gpu or if the context is unavailable. Errors after setup fail
+the check.
 """
 
 from __future__ import annotations
@@ -56,11 +57,22 @@ FORMATS = {
 
 
 def read_dds(path: str, level: int = 0):
-    data = open(path, "rb").read()
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read()
+    except OSError as error:
+        sys.exit(f"decode-outside: cannot read {path}: {error}")
     if data[:4] != b"DDS " or data[84:88] != b"DX10":
         sys.exit(f"decode-outside: {path} is not a DX10 DDS")
+    header_size = 148
+    if len(data) < header_size:
+        sys.exit(f"decode-outside: {path} has a truncated DX10 DDS header ({len(data)} of {header_size} bytes)")
     height, width = struct.unpack_from("<2I", data, 12)
+    if width == 0 or height == 0:
+        sys.exit(f"decode-outside: {path} has invalid dimensions {width}x{height}")
     levels = max(1, struct.unpack_from("<I", data, 28)[0])
+    if levels > max(width, height).bit_length():
+        sys.exit(f"decode-outside: {path} declares {levels} mip levels for {width}x{height}")
     dxgi = struct.unpack_from("<I", data, 128)[0]
     if dxgi not in FORMATS:
         sys.exit(f"decode-outside: {path} has DXGI format {dxgi}, which this script does not decode")
@@ -68,11 +80,18 @@ def read_dds(path: str, level: int = 0):
         sys.exit(f"decode-outside: {path} has {levels} level(s), not a level {level}")
     name, block_bytes, channels, gl_format = FORMATS[dxgi]
     # A DDS stores its levels largest first, each halved and never below one.
-    offset = 148
+    offset = header_size
     for _ in range(level):
         offset += ((width + 3) // 4) * ((height + 3) // 4) * block_bytes
         width, height = max(1, width // 2), max(1, height // 2)
     size = ((width + 3) // 4) * ((height + 3) // 4) * block_bytes
+    # texture2ddecoder computes the RGBA allocation with 32-bit arithmetic
+    # and passes only the source pointer to its native decoder.
+    if width * height * 4 > 0x7fffffff:
+        sys.exit(f"decode-outside: {path} level {level} is too large for the decoder")
+    if len(data) < offset + size:
+        available = max(0, len(data) - offset)
+        sys.exit(f"decode-outside: {path} has a truncated level {level} ({available} of {size} bytes)")
     return name, width, height, channels, gl_format, data[offset : offset + size]
 
 
@@ -93,22 +112,30 @@ def gl_text(value) -> str:
     return bytes(value).decode("utf-8", "replace")
 
 
+class _GpuUnavailable(Exception):
+    pass
+
+
 def gpu(gl_format: int, blocks: bytes, width: int, height: int):
     os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
-    from OpenGL import EGL, GL
+    try:
+        from OpenGL import EGL, GL
 
-    display = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
-    if not EGL.eglInitialize(display, ctypes.c_long(), ctypes.c_long()):
-        raise RuntimeError("EGL did not initialise")
-    EGL.eglBindAPI(EGL.EGL_OPENGL_API)
-    attributes = (ctypes.c_int * 5)(EGL.EGL_SURFACE_TYPE, EGL.EGL_PBUFFER_BIT, EGL.EGL_RENDERABLE_TYPE, EGL.EGL_OPENGL_BIT, EGL.EGL_NONE)
-    configs = (EGL.EGLConfig * 1)()
-    count = ctypes.c_long()
-    if not EGL.eglChooseConfig(display, attributes, configs, 1, count) or count.value < 1:
-        raise RuntimeError("EGL offers no OpenGL config")
-    context = EGL.eglCreateContext(display, configs[0], EGL.EGL_NO_CONTEXT, None)
-    if not EGL.eglMakeCurrent(display, EGL.EGL_NO_SURFACE, EGL.EGL_NO_SURFACE, context):
-        raise RuntimeError("EGL could not make a surfaceless context current")
+        display = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
+        if not EGL.eglInitialize(display, ctypes.c_long(), ctypes.c_long()):
+            raise RuntimeError("EGL did not initialise")
+        EGL.eglBindAPI(EGL.EGL_OPENGL_API)
+        attributes = (ctypes.c_int * 5)(EGL.EGL_SURFACE_TYPE, EGL.EGL_PBUFFER_BIT, EGL.EGL_RENDERABLE_TYPE, EGL.EGL_OPENGL_BIT, EGL.EGL_NONE)
+        configs = (EGL.EGLConfig * 1)()
+        count = ctypes.c_long()
+        if not EGL.eglChooseConfig(display, attributes, configs, 1, count) or count.value < 1:
+            raise RuntimeError("EGL offers no OpenGL config")
+        context = EGL.eglCreateContext(display, configs[0], EGL.EGL_NO_CONTEXT, None)
+        if not EGL.eglMakeCurrent(display, EGL.EGL_NO_SURFACE, EGL.EGL_NO_SURFACE, context):
+            raise RuntimeError("EGL could not make a surfaceless context current")
+    except Exception as error:
+        raise _GpuUnavailable(str(error)) from error
+
     renderer = gl_text(GL.glGetString(GL.GL_RENDERER))
 
     source = GL.glGenTextures(1)
@@ -208,8 +235,12 @@ def main() -> int:
     else:
         try:
             decoded, renderer = gpu(gl_format, blocks, width, height)
-        except Exception as error:  # no display, no driver, no format support
+        except _GpuUnavailable as error:
             line += f" gpu=unavailable ({error})"
+        except Exception as error:
+            failed = True
+            line += " gpu=failed"
+            print(f"decode-outside: GPU check failed ({error})", file=sys.stderr)
         else:
             difference = worst(decoded)
             limit = 0 if name == "bc7" else (2 if args.allow is None else args.allow)

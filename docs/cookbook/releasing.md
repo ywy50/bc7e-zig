@@ -62,6 +62,10 @@ publishes the release. What a release contains is in the root
    RUNNER=wine tools/verify-archive.sh x86_64-windows dist
    ```
 
+   For builds that include the Windows ZIP, `SOURCE_DATE_EPOCH` must be at
+   or before 2107-12-31 23:59:58 UTC. ZIP rounds to two-second steps, and
+   later times can wrap back to 1980.
+
    CI runs the packaging and the two Linux verifications on every push, so a
    change that breaks them fails before a tag can.
 

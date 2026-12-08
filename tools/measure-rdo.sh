@@ -104,13 +104,6 @@ print(f"{100.0 * (a - b) / a:.2f}" if a else "0.00")
 PY
 }
 
-printf 'lambda %s, %sx%s, %s\n' "$lambda" "$width" "$height" "$image"
-printf '%-10s %10s %10s %8s' "format" "zlib-9" "rdo" "saving"
-if [ "$have_zstd" = yes ]; then
-    printf ' %10s %10s %8s' "zstd-19" "rdo" "saving"
-fi
-printf '\n'
-
 measure() {
     format=$1
     label=$2
@@ -172,9 +165,21 @@ PY
     printf '  %-10s rdo   psnr: %s\n' "$label" "$rdo_psnr"
 }
 
-measure bc1 bc1 bc7e rgb
-measure bc3 bc3 bc7e rgba
-measure bc4 bc4 bc7e r
-measure bc5 bc5 bc7e rg
-measure bc7 bc7e bc7e rgba
-measure bc7 scalar-bc7 scalar rgba
+# Publish only after all six cases have their sizes and PSNR. A failed
+# encode or PSNR command exits under set -e and leaves no partial table.
+{
+    measure bc1 bc1 bc7e rgb
+    measure bc3 bc3 bc7e rgba
+    measure bc4 bc4 bc7e r
+    measure bc5 bc5 bc7e rg
+    measure bc7 bc7e bc7e rgba
+    measure bc7 scalar-bc7 scalar rgba
+} >"$work/rows"
+
+printf 'lambda %s, %sx%s, %s\n' "$lambda" "$width" "$height" "$image"
+printf '%-10s %10s %10s %8s' "format" "zlib-9" "rdo" "saving"
+if [ "$have_zstd" = yes ]; then
+    printf ' %10s %10s %8s' "zstd-19" "rdo" "saving"
+fi
+printf '\n'
+cat "$work/rows"

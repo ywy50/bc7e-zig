@@ -45,7 +45,7 @@ knobs.
 | `--rdo-ultrasmooth` | on | passes the ultrasmooth MSE scales | off if smooth blocks smear | `ert.Settings` |
 | `--threads` | 0 (one per CPU) | BC7 and BC1-BC5 worker count, and the RDO chunk count | 1 for reproducible timing | `src/tool.zig`, `src/bc7e.zig`; capped at four times the CPU count and at the block count, while the RDO pass caps at 128, upstream's own cap, because its chunk count decides the bytes |
 | `--mips` | off | full chain to 1x1 | on for sampled textures | `src/image.zig` |
-| `--srgb` | off | linear-light mips and an `_SRGB` declaration | on for colour textures | `src/image.zig`, container writers |
+| `--srgb` | off | linear-light mips and an `_SRGB` declaration for formats with that variant | on for colour textures | `src/image.zig`, container writers |
 | `--flip-y` | off | reverses source rows | on for bottom-up sources | `src/image.zig` |
 | `--alpha-from FILE` | the source's own alpha | pastes FILE's green channel into the source's alpha, top-left over the shared area | a separate mask, or to reproduce upstream's `-a` | `image.applyAlphaFrom` |
 

@@ -37,15 +37,26 @@ bc7enc --preset basic --mips --srgb texture.png -o texture.ktx2
 |---|---|---|
 | 0 | none | The run finished: a container or a sweep CSV was written, or `--help` or `--version` printed and stopped |
 | 1 | other | A failure with no code of its own: out of memory, an internal error |
-| 2 | usage | An argument was wrong, a value was missing, or two files named by the arguments are the same file. The usage was printed and no output was written |
+| 2 | usage | An argument was wrong, a value was missing, or an output aliases an input or another output. The tool prints usage. An [alias refusal](report.md#guarantees) can leave an empty output file |
 | 3 | cannot read | An input file could not be opened or read: missing, a directory, no permission |
 | 4 | cannot decode | An input was read but cannot be used: not a PNG the reader accepts ([`png-input.md`](png-input.md)), or a sweep listing with no picture in it |
-| 5 | cannot write | An output file could not be created or written |
+| 5 | cannot write | An output file could not be created or written, or writing a report, CSV row or sweep CSV to stdout failed |
 
 The codes are `tool.Exit` in `src/tool.zig`. `tools/cli-checks.sh` pins one
 case or more for each of 0, 2, 3, 4 and 5, and requires every hostile argument
 vector to end with a code from this table and no trap. A caller treats any
 other non-zero code as it treats 1.
+
+PNG inputs and alpha masks have a 1 GiB read limit. Sweep listings have a
+16 MiB limit. For regular files, the tool checks the size before allocating
+memory for the read. It also enforces the limit during the read. The test
+`bounded input reads reject oversized regular files before allocating` checks
+early refusal and acceptance of a file exactly at the limit.
+On Windows, a sweep reports a listed picture path that exceeds the Windows
+UTF-16 path limit as a read error (exit 3).
+
+On Windows, an ordinary output path whose filename ends in a dot or space
+is refused before that file is opened (exit 5).
 
 ## `--version`
 
@@ -83,6 +94,10 @@ Not stable, and free to change in any release: the wording of messages on
 stdout and stderr, including the `wrote` line and the text after a path; the
 help text's layout; any time printed; and the report's numbers when the bytes
 they measure change.
+
+`--rdo-debug` counts rewrites per block component for BC3 and BC5. BC3
+contributes one colour and one alpha component per block, and BC5 contributes
+one red and one green component. Other formats count whole blocks.
 
 ## Breaking changes, and how the version shows them
 

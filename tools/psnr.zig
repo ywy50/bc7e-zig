@@ -107,6 +107,7 @@ fn payloadAtLevel(file: []const u8, format: Format, w: usize, h: usize, level: u
         if (legacy != format) return error.FormatMismatch;
         const height = std.mem.readInt(u32, file[12..16], .little);
         const width = std.mem.readInt(u32, file[16..20], .little);
+        if (width == 0 or height == 0) return error.BadDimensions;
         // The legacy header has no field-size check at all; bound the walk.
         // A count past the chain the dimensions can halve to is the same lie
         // the DX10 parser refuses: the walk would otherwise treat bytes after
@@ -143,14 +144,14 @@ fn payloadAtLevel(file: []const u8, format: Format, w: usize, h: usize, level: u
         if (entry + bc7enc.ktx2.level_index_size > file.len) return error.Truncated;
         const offset: usize = @intCast(std.mem.readInt(u64, file[entry..][0..8], .little));
         const length: usize = @intCast(std.mem.readInt(u64, file[entry + 8 ..][0..8], .little));
-        if (length != expected) return error.LengthMismatch;
+        const uncompressed_length = std.mem.readInt(u64, file[entry + 16 ..][0..8], .little);
+        if (length != expected or uncompressed_length != length) return error.LengthMismatch;
         // Compare without adding: a crafted header can put both near 2^64,
         // and `offset + length` would trap instead of being refused.
         if (offset > file.len or length > file.len - offset) return error.Truncated;
-        // The payload must start after the metadata the header declares, on
-        // the 8-byte boundary the spec gives a level offset. Without the lower
-        // bound a crafted index could point the measurement at the header.
-        if (offset < header.base_data or offset % 8 != 0) return error.BadOffset;
+        // The payload starts after the metadata, on a boundary aligned to
+        // the format's block size (8 or 16 bytes for the formats read here).
+        if (offset < header.base_data or offset % payloadBlockBytes(format) != 0) return error.BadOffset;
         return file[offset..][0..length];
     }
 
@@ -641,6 +642,13 @@ test "a legacy fourCC DDS mip level is read" {
     // A request for the missing 1x1 tail is within the dimensions but truncated.
     std.mem.writeInt(u32, file[28..32], 6, .little);
     try testing.expectError(error.Truncated, payloadAtLevel(&file, .bc1, 1, 1, 3));
+
+    // Halving a zero axis must not make the file look like a real mip chain.
+    std.mem.writeInt(u32, file[16..20], 0, .little);
+    try testing.expectError(error.BadDimensions, payloadAtLevel(&file, .bc1, 1, 4, 1));
+    std.mem.writeInt(u32, file[16..20], 8, .little);
+    std.mem.writeInt(u32, file[12..16], 0, .little);
+    try testing.expectError(error.BadDimensions, payloadAtLevel(&file, .bc1, 4, 1, 1));
 }
 
 test "a legacy DDS does not score padding as a level past the chain" {
@@ -663,7 +671,7 @@ test "a legacy DDS does not score padding as a level past the chain" {
     try testing.expectError(error.LevelOutOfRange, payloadAtLevel(&file, .bc1, 1, 1, 4));
 }
 
-test "a level walk refuses dimensions the size arithmetic cannot hold" {
+test "a level walk refuses invalid base dimensions" {
     const allocator = testing.allocator;
     var l0: [64]u8 = @splat(0);
     var l1: [16]u8 = @splat(0);
@@ -689,6 +697,13 @@ test "a level walk refuses dimensions the size arithmetic cannot hold" {
     std.mem.writeInt(u32, legacy[76..80], 32, .little);
     @memcpy(legacy[84..88], "DXT1");
     try testing.expectError(error.Unsupported, payloadAtLevel(&legacy, .bc1, 4, 4, 1));
+
+    std.mem.writeInt(u32, legacy[12..16], 8, .little);
+    std.mem.writeInt(u32, legacy[16..20], 0, .little);
+    try testing.expectError(error.BadDimensions, payloadAtLevel(&legacy, .bc1, 1, 4, 1));
+    std.mem.writeInt(u32, legacy[12..16], 0, .little);
+    std.mem.writeInt(u32, legacy[16..20], 8, .little);
+    try testing.expectError(error.BadDimensions, payloadAtLevel(&legacy, .bc1, 4, 1, 1));
 }
 
 test "mutated containers are read or refused, never trap" {
@@ -768,6 +783,10 @@ test "a KTX2 is read from its level 0 index entry, which is stored last" {
     const short = out.written()[0 .. bc7enc.ktx2.header_size + 8];
     try testing.expectError(error.Truncated, levelPayload(short, .bc7, 8, 8));
 
+    // Level 0 starts inside the file, but its final byte is missing.
+    const short_payload = out.written()[0 .. out.written().len - 1];
+    try testing.expectError(error.Truncated, levelPayload(short_payload, .bc7, 8, 8));
+
     // A level index that points past the end, with a length that matches, is
     // refused without adding the two.
     const crafted = try testing.allocator.dupe(u8, out.written());
@@ -779,10 +798,25 @@ test "a KTX2 is read from its level 0 index entry, which is stored last" {
     // has to start after the level index, the DFD and any key/value block.
     std.mem.writeInt(u64, crafted[bc7enc.ktx2.header_size..][0..8], 0, .little);
     try testing.expectError(error.BadOffset, levelPayload(crafted, .bc7, 8, 8));
-    // Level offsets are 8-byte aligned.
+    // Offsets with arbitrary byte alignment are refused.
     const base = bc7enc.ktx2.parseHeader(out.written()) catch unreachable;
     std.mem.writeInt(u64, crafted[bc7enc.ktx2.header_size..][0..8], base.base_data + 2, .little);
     try testing.expectError(error.BadOffset, levelPayload(crafted, .bc7, 8, 8));
+
+    // Eight bytes before the real offset is still within the level data,
+    // but would read half a block from the preceding mip.
+    const offset = std.mem.readInt(u64, out.written()[bc7enc.ktx2.header_size..][0..8], .little);
+    std.mem.writeInt(u64, crafted[bc7enc.ktx2.header_size..][0..8], offset - 8, .little);
+    try testing.expectError(error.BadOffset, levelPayload(crafted, .bc7, 8, 8));
+
+    @memcpy(crafted, out.written());
+    const entry = crafted[bc7enc.ktx2.header_size..][0..bc7enc.ktx2.level_index_size];
+    // The uncompressed length must agree with the stored length, and even
+    // two matching lengths must describe the full 8x8 BC7 payload.
+    std.mem.writeInt(u64, entry[16..24], level0.len - 1, .little);
+    try testing.expectError(error.LengthMismatch, levelPayload(crafted, .bc7, 8, 8));
+    std.mem.writeInt(u64, entry[8..16], level0.len - 1, .little);
+    try testing.expectError(error.LengthMismatch, levelPayload(crafted, .bc7, 8, 8));
 }
 
 /// A file this tool will measure: a four-level BC7 chain in DX10 or KTX2, or

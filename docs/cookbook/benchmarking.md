@@ -146,6 +146,10 @@ zig-out/bin/psnr --format bc7 --level 2 level2.rgba 32 32 texture.dds
 
 ## Measure speed
 
+Both timing scripts require `cc` or `zig cc` to build a monotonic clock
+reader. They stop before timing if the reader is unavailable, since a
+wall-clock correction can distort elapsed time.
+
 `tools/bench.sh` prints a row for presets 0, 3 and 6 (ultrafast, basic and
 slowest), which bracket the range: the port at one thread and at 32 threads,
 then the SSE2 and AVX2 references the same way. The 32 is fixed, whatever the
@@ -166,8 +170,8 @@ compressing time the tool reports, the whole run's wall time and its processor
 time. A third argument sets the thread count, and the PSNR run uses that same
 count. A count above four times the CPU count is refused: the encoders would
 run fewer workers and the row would not be that count. The table is withheld
-unless every preset produced a row. A row with no wall or processor time,
-or a compress time of 0 ms, is not a row.
+unless every preset produced a row. Each timed encode must write a nonempty
+texture and report wall and processor times and a nonzero compress time.
 
 ```bash
 tools/bench-presets.sh picture.png

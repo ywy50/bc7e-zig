@@ -17,7 +17,7 @@ of their bytes, parameters or defaults.
 | Match upstream's bytes by default; keep a difference only when a measurement shows it is better, document it with that measurement and pin it with a test; an unmeasured or equal difference is changed back to upstream | [`../../AGENTS.md`](../../AGENTS.md), order 2 |
 | Exactness is measured against ISPC `--target=sse2` without fast-math, not the AVX2 default | [decision 0003](../decisions/0003-exactness-target.md) |
 | A change to block bytes is a quality change: changelog entry, measured against the previous commit | [`../contracts/library.md`](../contracts/library.md), Stability |
-| `rgbcx`'s tables are global; initialise the approximation once before any worker, and never re-initialise during encoding | [`../contracts/library.md`](../contracts/library.md), Initialisation |
+| Each BC1 colour block uses one snapshot of `rgbcx`'s process-wide approximation | [`../contracts/library.md`](../contracts/library.md), Initialisation |
 | Forced selectors are 0..3 for BC1 and 0..7 for BC4/BC5, asserted in safe builds | [`../contracts/library.md`](../contracts/library.md), BC1-BC5 |
 | The BC4 mode flags keep upstream's values — 8-value is bit 0, 6-value is bit 1 — so a single-mode caller gets the order it names | [`../contracts/library.md`](../contracts/library.md), BC1-BC5 |
 | The HQ search radius is clamped to 255, which already reaches every endpoint | [`../contracts/library.md`](../contracts/library.md), BC1-BC5 |

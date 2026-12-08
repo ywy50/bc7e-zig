@@ -117,10 +117,10 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
-    // Filters are applied when the test binary is compiled. The runner rejects
-    // a runtime `--test-filter`, and an empty list runs the whole suite. The
-    // same list goes to every test binary, so a name that lives in only one of
-    // them still succeeds: the others report zero tests.
+    // Filters are applied at compile time because the runner rejects a runtime
+    // `--test-filter`. The standalone decoder smoke test runs unfiltered.
+    // Each other test binary receives the same list and can run zero tests
+    // when no names match.
     const test_filters = b.option(
         []const []const u8,
         "test-filter",
@@ -138,8 +138,6 @@ pub fn build(b: *std.Build) void {
     };
     const mod_tests = b.addTest(.{ .root_module = mod_test_root, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
-    const exe_tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters });
-    const run_exe_tests = b.addRunArtifact(exe_tests);
 
     const test_step = b.step("test", "Run the tests");
     test_step.dependOn(&run_mod_tests.step);
@@ -163,35 +161,25 @@ pub fn build(b: *std.Build) void {
     const fuzz_tests = b.addTest(.{ .root_module = mod_test_root, .use_llvm = true, .filters = test_filters });
     const lib_test_step = b.step("test-lib", "Run the library's tests alone, built with LLVM (the --fuzz target)");
     lib_test_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
-    test_step.dependOn(&run_exe_tests.step);
 
     // The comparison harness encodes a raw RGBA8 file to blocks. It is a
     // development tool, not the command-line encoder, so it is not installed
     // by the default step. `tools/` is outside the package's file whitelist in
     // `build.zig.zon`, so every target rooted there is registered only when the
-    // directory is present: a tree built from the published package runs 140
-    // tests, and a checkout runs the harness's nine as well. The probe looks
-    // beside build.zig. Zig finds that file in a parent and does not change
-    // directory, so a cwd probe would miss `tools/` and drop these steps. It
-    // is not a configure dependency, because Zig 0.17 fails to configure a
-    // missing path; the only consequence is that a package tree which later
-    // gains `tools/` keeps its cached configuration until `build.zig` changes.
+    // directory is present. A checkout also runs the PSNR, docs checker and
+    // changelog checker tests. The probe looks beside build.zig. Zig finds
+    // that file in a parent without changing directory, so a cwd probe would
+    // miss `tools/` and drop these steps. The probe cannot be a configure
+    // dependency because Zig 0.17 fails to configure a missing path. A package
+    // tree that gains `tools/` keeps its cached configuration until `build.zig`
+    // changes.
     // `tools/package-check.sh` runs the whitelisted tree for real.
     const have_tools = if (b.root.root_dir.handle.access(b.graph.io, "tools", .{})) |_| true else |_| false;
-    // CI's formatter check. `tools/` is checkout-only, same as the steps below:
-    // a missing path fails configuration on Zig 0.17.
-    const fmt_paths: []const std.Build.LazyPath = if (have_tools) &.{
-        b.path("build.zig"),
-        b.path("build.zig.zon"),
-        b.path("src"),
-        b.path("tools"),
-    } else &.{
-        b.path("build.zig"),
-        b.path("build.zig.zon"),
-        b.path("src"),
-    };
-    const fmt_step = b.step("fmt", "Check formatting (the CI formatter check)");
-    fmt_step.dependOn(&b.addFmt(.{ .paths = fmt_paths, .check = true }).step);
+    // Include checkout-only tools in CI's Zig source checks when present.
+    const fmt = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check", "--ast-check", "build.zig", "build.zig.zon", "src" });
+    fmt.setCwd(b.path("."));
+    if (have_tools) fmt.addArg("tools");
+    b.step("fmt", "Check Zig formatting and AST diagnostics").dependOn(&fmt.step);
     if (have_tools) {
         const raw_bc7 = b.addExecutable(.{
             .name = "raw-bc7",

@@ -10,6 +10,32 @@ is the procedure.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Changed
+
+- RDO searches use the corrected distortion scale and smoothness scores.
+  Encodes that enable RDO can produce different block bytes. Rewrite statistics
+  count BC3 and BC5 components separately and handle passes with no candidates.
+- Sweeps encode each image once and reuse its base blocks across all lambda
+  values. Sweep CSV headers escape control bytes and names that spreadsheets
+  could interpret as formulas.
+- BC7 batches avoid repeated table checks. The PNG reader, container
+  verification and deflate size measurement use less peak memory.
+
+### Fixed
+
+- BC4 and BC5 reports measure the selected source channels, including a
+  supplied alpha mask when selected. BC1 RGB reports omit alpha measurements.
+- PNG, DDS and KTX2 readers reject malformed sizes, streams and layouts before
+  using them. The CLI checks input sizes before allocating for regular files.
+- Concurrent writes to a regular report, sweep CSV or unpacked PNG serialize
+  when file locks are available. Container publication checks file aliases and
+  preserves destinations created concurrently. The CLI supports write-only
+  output files and reports write failures on stdout.
+- Benchmark and RDO measurement scripts reject stale outputs and incomplete
+  results. Archive checks detect version, timestamp and packaging failures.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
@@ -1210,5 +1236,6 @@ is the procedure.
   11.73%/12.36%. The bytes equal upstream `bc7enc -z1.0 -zt` for every
   format on both this image and the synthetic fixture.
 
-[Unreleased]: https://github.com/ywy50/bc7e-zig/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ywy50/bc7e-zig/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ywy50/bc7e-zig/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ywy50/bc7e-zig/releases/tag/v0.1.0

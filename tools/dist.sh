@@ -8,8 +8,8 @@
 # zig-out/dist. Zig cross-compiles each, so one Linux machine builds the whole
 # release; the packaging itself uses GNU tar, sha256sum, zip and file.
 #
-#   x86_64-linux    bc7enc-x86_64-linux.tar.gz      static, any distribution
-#   aarch64-linux   bc7enc-aarch64-linux.tar.gz     static, any distribution
+#   x86_64-linux    bc7enc-x86_64-linux.tar.gz      static
+#   aarch64-linux   bc7enc-aarch64-linux.tar.gz     static
 #   x86_64-windows  bc7enc-x86_64-windows.zip
 #   x86_64-macos    bc7enc-x86_64-macos.tar.gz
 #   aarch64-macos   bc7enc-aarch64-macos.tar.gz     ad-hoc signed by the linker
@@ -26,7 +26,7 @@
 # the Unix epoch when it is unset; owners are root; names are sorted in the C
 # locale; directory modes do not follow the caller's umask. gzip -n drops the
 # compressor's timestamp. zip has no equivalent, so its members are touched
-# and stored with TZ=UTC.
+# and stored with TZ=UTC0.
 set -eu
 
 # Name a missing packager before the cross-compile. zip, GNU tar and
@@ -95,6 +95,21 @@ all) selected=$targets ;;
     ;;
 esac
 
+epoch=${SOURCE_DATE_EPOCH:-0}
+case "$epoch" in
+*[!0-9]*) echo "dist: SOURCE_DATE_EPOCH must be seconds since 1970" >&2; exit 1 ;;
+esac
+case "$target" in
+all | *-windows)
+    # ZIP rounds to two-second steps. The following second would round
+    # into 2108 and wrap the DOS date back to 1980.
+    [ "$epoch" -le 4354819198 ] 2>/dev/null || {
+        echo "dist: SOURCE_DATE_EPOCH is too late for Windows ZIP (maximum 2107-12-31 23:59:58 UTC)" >&2
+        exit 1
+    }
+    ;;
+esac
+
 preflight "$target"
 version=$(sed -n 's/^ *\.version = "\([^"]*\)",.*/\1/p' "$root/build.zig.zon" | head -1)
 [ -n "$version" ] || { echo "dist: no .version in build.zig.zon" >&2; exit 1; }
@@ -112,17 +127,23 @@ build_archive() (
     case "$target" in *-windows) exe=bc7enc.exe ;; esac
     bin="$work/build/bin/$exe"
 
-    # bc7enc links no libc, so a Linux binary runs on any distribution. A dynamic
-    # one would not, and fails here instead of in someone's hands.
+    # Check that the Linux binaries are statically linked.
     case "$target" in
     *-linux)
         command -v file >/dev/null 2>&1 || { echo "dist: 'file' is needed to check the binary is static" >&2; exit 1; }
         # -b: the path is in the default output, so a directory named
         # "dynamically" would look like a dynamically linked binary.
-        if file -b "$bin" | grep -q dynamically; then
+        linkage=$(file -b "$bin") || {
+            status=$?
+            echo "dist: cannot check linkage of $bin" >&2
+            exit "$status"
+        }
+        case "$linkage" in
+        *dynamically*)
             echo "dist: $bin is dynamically linked; Linux releases are static" >&2
             exit 1
-        fi
+            ;;
+        esac
         ;;
     esac
 
@@ -135,7 +156,12 @@ build_archive() (
     "$(uname -m | sed s/arm64/aarch64/)-macos") [ "$(uname -s)" = Darwin ] && runner="env" ;;
     esac
     if [ -n "$runner" ]; then
-        reported=$(WINEDEBUG=-all "$runner" "$bin" --version | tr -d '\r')
+        reported=$(WINEDEBUG=-all "$runner" "$bin" --version) || {
+            status=$?
+            echo "dist: cannot read the version from the $target binary" >&2
+            exit "$status"
+        }
+        reported=$(printf '%s' "$reported" | tr -d '\r')
         [ "$reported" = "$version" ] || {
             echo "dist: the $target binary reports '$reported', build.zig.zon says $version" >&2
             exit 1
@@ -161,35 +187,42 @@ build_archive() (
     # or ctime headers (pax would store the clock). gzip of a pipe-less file
     # with -n stores no name and no timestamp. Zip cannot represent dates
     # before 1980, so an epoch of 0 is stored as 1980-01-01, still stably.
-    epoch=${SOURCE_DATE_EPOCH:-0}
-    case "$epoch" in
-    *[!0-9]*) echo "dist: SOURCE_DATE_EPOCH must be seconds since 1970" >&2; exit 1 ;;
-    esac
     find "$stage" -exec touch -d "@$epoch" {} +
     find "$stage" -type d -exec chmod 755 {} +
     find "$stage" -type f -exec chmod 644 {} +
     chmod 755 "$stage/$exe"
 
+    # Keep a previous archive and checksum until both replacements are ready.
+    # Stage them on the destination filesystem so publication uses renames.
+    publish=$(mktemp -d "$out/.$name.XXXXXX")
+    trap 'rm -rf "$work" "$publish"' EXIT
+
     case "$target" in
     *-windows)
-        rm -f "$out/$archive"
-        # zip records local time and readdir order. Touch above fixed the times;
-        # the list is sorted, and TZ=UTC makes the DOS timestamp follow the epoch
-        # rather than the host's zone. An empty list is a failed stage.
+        # zip records local time and readdir order. Sort the list and use
+        # POSIX UTC so leap-aware zone files cannot shift the DOS timestamps.
+        # An empty list is a failed stage.
         (cd "$out" && find "$name" -print >"$work/zip-list")
         LC_ALL=C sort -o "$work/zip-list" "$work/zip-list"
         [ -s "$work/zip-list" ]
-        (cd "$out" && TZ=UTC zip -q -X -@ "$archive" <"$work/zip-list")
+        (cd "$out" && TZ=UTC0 zip -q -X -@ "$publish/$archive" <"$work/zip-list")
         ;;
     *)
-        rm -f "$out/$archive"
         LC_ALL=C TZ=UTC tar -C "$out" --format=ustar --sort=name --mtime="@$epoch" \
             --owner=0 --group=0 --numeric-owner \
             -cf "$work/archive.tar" "$name"
-        gzip -n -c "$work/archive.tar" >"$out/$archive"
+        gzip -n -c "$work/archive.tar" >"$publish/$archive"
         ;;
     esac
-    (cd "$out" && sha256sum "$archive" >"$archive.sha256" && cat "$archive.sha256")
+    (cd "$publish" && sha256sum "$archive" >"$archive.sha256")
+    for member in "$archive" "$archive.sha256"; do
+        if [ -d "$out/$member" ]; then
+            echo "dist: cannot replace $out/$member: it is a directory" >&2
+            exit 1
+        fi
+    done
+    mv -f "$publish/$archive" "$publish/$archive.sha256" "$out/"
+    cat "$out/$archive.sha256"
 )
 
 set --

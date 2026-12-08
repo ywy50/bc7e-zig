@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const bc7enc = @import("bc7enc");
+const raw_output = @import("raw-output.zig");
 const bc7e = bc7enc.bc7e;
 
 pub fn main(init: std.process.Init) void {
@@ -144,35 +145,26 @@ fn run(init: std.process.Init) !void {
         writeStderr(init.io, "raw-bc7: monotonic clock read failed; this time decides nothing\n");
         std.process.exit(1);
     }
-    const elapsed_ms: i64 = start.durationTo(end).toMilliseconds();
+    const elapsed_ns = start.durationTo(end).toNanoseconds();
+    const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms;
     // Same cap `bc7e.compressBlocksThreaded` just applied. The request is
     // what the caller typed; the line has to name the run that was timed.
     const requested = if (threads == 0) cpu_count else threads;
     const used = @max(@min(requested, @min(ceiling, nblocks)), 1);
 
-    var file = std.Io.Dir.cwd().createFile(init.io, out_path, .{ .truncate = false }) catch |err| {
+    var file = std.Io.Dir.cwd().createFile(init.io, out_path, .{ .read = @import("builtin").os.tag == .windows, .truncate = false }) catch |err| {
         const line = std.fmt.allocPrint(arena, "raw-bc7: cannot write {s}: {s}\n", .{ out_path, @errorName(err) }) catch "raw-bc7: cannot write output\n";
         writeStderr(init.io, line);
         std.process.exit(1);
     };
     defer file.close(init.io);
-    // Empty a regular file only once the handle is open. A write that stops
-    // after some bytes are already on disk would otherwise leave a prefix the
-    // next reader treats as the finished block list. A pipe has no length.
-    const regular = fileIsRegular(init.io, file, out_path);
-    if (regular) setLengthOrExit(init.io, arena, file, out_path, 0);
-    var buf: [4096]u8 = undefined;
-    var writer = file.writer(init.io, &buf);
-    // A full disk fails here, after createFile has already succeeded. Leaving
-    // that to main prints Zig's error line and does not name the path.
-    writer.interface.writeAll(blocks) catch |err| {
-        if (regular) undoShortWrite(init.io, file, out_path);
-        const line = std.fmt.allocPrint(arena, "raw-bc7: cannot write {s}: {s}\n", .{ out_path, @errorName(err) }) catch "raw-bc7: cannot write output\n";
-        writeStderr(init.io, line);
-        std.process.exit(1);
-    };
-    writer.interface.flush() catch |err| {
-        if (regular) undoShortWrite(init.io, file, out_path);
+    var rollback_error: ?std.Io.File.SetLengthError = null;
+    raw_output.write(init.io, file, blocks, &rollback_error) catch |err| {
+        if (rollback_error) |cause| {
+            var buffer: [512]u8 = undefined;
+            const line = std.fmt.bufPrint(&buffer, "raw-bc7: {s} may be short: cannot restore its length: {s}\n", .{ out_path, @errorName(cause) }) catch "raw-bc7: output may be short: cannot restore its length\n";
+            writeStderr(init.io, line);
+        }
         const line = std.fmt.allocPrint(arena, "raw-bc7: cannot write {s}: {s}\n", .{ out_path, @errorName(err) }) catch "raw-bc7: cannot write output\n";
         writeStderr(init.io, line);
         std.process.exit(1);
@@ -182,39 +174,9 @@ fn run(init: std.process.Init) !void {
     const line = try std.fmt.bufPrint(&out, "blocks={d} threads={d} ms={d:.3}\n", .{
         blocks.len / 16,
         used,
-        @as(f64, @floatFromInt(elapsed_ms)),
+        elapsed_ms,
     });
     writeStderr(init.io, line);
-}
-
-/// Whether `file` is a regular file. A failed stat is fatal: skipping the
-/// truncation would leave a previous run's tail after the new bytes.
-fn fileIsRegular(io: std.Io, file: std.Io.File, path: []const u8) bool {
-    const stat = file.stat(io) catch |err| {
-        var buffer: [512]u8 = undefined;
-        const line = std.fmt.bufPrint(&buffer, "raw-bc7: cannot write {s}: {s}\n", .{ path, @errorName(err) }) catch "raw-bc7: cannot write output\n";
-        writeStderr(io, line);
-        std.process.exit(1);
-    };
-    return stat.kind == .file;
-}
-
-fn setLengthOrExit(io: std.Io, arena: std.mem.Allocator, file: std.Io.File, path: []const u8, length: u64) void {
-    file.setLength(io, length) catch |err| {
-        const line = std.fmt.allocPrint(arena, "raw-bc7: cannot write {s}: {s}\n", .{ path, @errorName(err) }) catch "raw-bc7: cannot write output\n";
-        writeStderr(io, line);
-        std.process.exit(1);
-    };
-}
-
-/// Drop a partial write. The file was emptied before the write, so zero is
-/// the only length that does not look like a finished block list.
-fn undoShortWrite(io: std.Io, file: std.Io.File, path: []const u8) void {
-    file.setLength(io, 0) catch |err| {
-        var buffer: [512]u8 = undefined;
-        const line = std.fmt.bufPrint(&buffer, "raw-bc7: {s} may be short: cannot restore its length: {s}\n", .{ path, @errorName(err) }) catch "raw-bc7: output may be short: cannot restore its length\n";
-        writeStderr(io, line);
-    };
 }
 
 /// A closed stderr must not replace the exit that follows this line. The

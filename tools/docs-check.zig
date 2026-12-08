@@ -70,21 +70,12 @@ fn pagePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return copy;
 }
 
-/// Normalize a relative path: drop `.` and empty segments, apply `..`.
-fn normalize(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    var parts = std.array_list.Managed([]const u8).init(allocator);
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-        if (std.mem.eql(u8, part, "..")) {
-            if (parts.items.len > 0 and !std.mem.eql(u8, parts.items[parts.items.len - 1], "..")) {
-                _ = parts.pop();
-                continue;
-            }
-        }
-        try parts.append(part);
-    }
-    return std.mem.join(allocator, "/", parts.items);
+/// Resolve a Markdown link against its containing page using `/` separators.
+fn resolveLink(allocator: std.mem.Allocator, from: []const u8, link: []const u8) ![]const u8 {
+    // Leading slashes are separators even at the start of a link target.
+    const target = std.mem.trimStart(u8, link, "/");
+    const resolved = try std.fs.path.resolveAllocPosix(allocator, &.{ dirname(from), target });
+    return if (std.mem.eql(u8, resolved, ".")) resolved[0..0] else resolved;
 }
 
 /// Parse the front-matter block: a leading `---`, `key: value` lines, `---`.
@@ -116,56 +107,42 @@ fn parseHeader(page: *Page, problems: *std.array_list.Managed([]const u8), alloc
     }
 }
 
-/// Find the target of every markdown link in `text`.
-fn eachLink(text: []const u8, context: anytype, callback: anytype) !void {
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, text, pos, "](")) |start| {
-        // A `)` on a later line does not close this `](`. Taking it would
-        // swallow the next link into this target, and a `://` in the gap
-        // would then skip that link with no problem reported.
-        const line_end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
-        const end = std.mem.indexOfScalarPos(u8, text, start + 2, ')') orelse {
-            pos = start + 2;
-            continue;
-        };
-        if (end > line_end) {
-            pos = start + 2;
-            continue;
-        }
-        var target = text[start + 2 .. end];
-        pos = end + 1;
-        if (std.mem.indexOfScalar(u8, target, '#')) |hash| target = target[0..hash];
-        target = std.mem.trim(u8, target, " ");
-        if (target.len == 0) continue;
-        if (std.mem.indexOf(u8, target, "://") != null) continue;
-        if (std.mem.startsWith(u8, target, "mailto:")) continue;
-        try callback(context, target);
-    }
-}
+/// Iterate the relative targets of Markdown links.
+const LinkTargets = struct {
+    text: []const u8,
+    pos: usize = 0,
 
-const Context = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    root: []const u8,
-    problems: *std.array_list.Managed([]const u8),
-    from: []const u8,
+    fn next(self: *LinkTargets) ?[]const u8 {
+        const text = self.text;
+        while (std.mem.indexOfPos(u8, text, self.pos, "](")) |start| {
+            // A closing delimiter on a later line would swallow the next link.
+            self.pos = start + 2;
+            const line_end = std.mem.indexOfScalarPos(u8, text, self.pos, '\n') orelse text.len;
+            const end = std.mem.indexOfScalarPos(u8, text[0..line_end], self.pos, ')') orelse continue;
+            var target = text[self.pos..end];
+            self.pos = end + 1;
+            if (std.mem.indexOfScalar(u8, target, '#')) |hash| target = target[0..hash];
+            target = std.mem.trim(u8, target, " ");
+            if (target.len == 0) continue;
+            if (std.mem.indexOf(u8, target, "://") != null) continue;
+            if (std.mem.startsWith(u8, target, "mailto:")) continue;
+            return target;
+        }
+        return null;
+    }
 };
 
-fn checkLink(ctx: *Context, target: []const u8) !void {
-    const base = dirname(ctx.from);
-    const joined = if (base.len == 0)
-        try ctx.allocator.dupe(u8, target)
-    else
-        try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ base, target });
-    const resolved = try normalize(ctx.allocator, joined);
-    const full = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ ctx.root, resolved });
-    // A missing target is a broken link. Any other failure means the check
-    // never saw the file, and reporting it as missing would send the edit at
-    // the link.
-    std.Io.Dir.cwd().access(ctx.io, full, .{}) catch |err| switch (err) {
-        error.FileNotFound => try ctx.problems.append(try std.fmt.allocPrint(ctx.allocator, "{s}: link does not resolve: {s}", .{ ctx.from, target })),
-        else => try ctx.problems.append(try std.fmt.allocPrint(ctx.allocator, "{s}: cannot check link {s}: {s}", .{ ctx.from, target, @errorName(err) })),
-    };
+fn checkLinks(allocator: std.mem.Allocator, io: std.Io, root: []const u8, page: Page, problems: *std.array_list.Managed([]const u8)) !void {
+    var links: LinkTargets = .{ .text = page.text };
+    while (links.next()) |target| {
+        const resolved = try resolveLink(allocator, page.path, target);
+        const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, resolved });
+        // Report a broken link only when the target is missing.
+        std.Io.Dir.cwd().access(io, full, .{}) catch |err| switch (err) {
+            error.FileNotFound => try problems.append(try std.fmt.allocPrint(allocator, "{s}: link does not resolve: {s}", .{ page.path, target })),
+            else => try problems.append(try std.fmt.allocPrint(allocator, "{s}: cannot check link {s}: {s}", .{ page.path, target, @errorName(err) })),
+        };
+    }
 }
 
 fn sourcePath(token: []const u8) ?[]const u8 {
@@ -249,16 +226,6 @@ const modules = [_]struct { name: []const u8, file: []const u8 }{
     .{ .name = "root", .file = "src/root.zig" },
 };
 
-/// What a read of a module source produced. An absent file is not a problem:
-/// the span does not claim the file exists. A file that cannot be read is,
-/// and it is remembered so later spans do not report a missing symbol for a
-/// source the checker never saw.
-const ModuleSource = union(enum) {
-    missing,
-    unreadable,
-    text: []const u8,
-};
-
 /// A code span of the form `module.symbol` claims that
 /// `src/<module>.zig` declares `symbol`. Only single-dot spans are checked, and
 /// only for the modules above, so a file name, a value or a dotted path is not
@@ -269,7 +236,7 @@ fn checkSymbolSpans(
     page: Page,
     repo_root: []const u8,
     io: std.Io,
-    cache: *std.StringHashMap(ModuleSource),
+    cache: *std.StringHashMap(?[]const u8),
     problems: *std.array_list.Managed([]const u8),
 ) !void {
     var in_fence = false;
@@ -306,23 +273,20 @@ fn checkSymbolSpans(
             for (modules) |known| {
                 if (!std.mem.eql(u8, module, known.name)) continue;
                 if (cache.get(known.file)) |cached| {
-                    source = switch (cached) {
-                        .missing, .unreadable => null,
-                        .text => |text| text,
-                    };
+                    source = cached;
                 } else {
                     const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ repo_root, known.file });
                     // A missing module file is not a claim the span made, so it
                     // is skipped. Any other read failure is: the span's symbol
                     // was not checked, and a clean exit would say that it was.
                     if (std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(4 << 20))) |text| {
-                        try cache.put(known.file, .{ .text = text });
+                        try cache.put(known.file, text);
                         source = text;
                     } else |err| switch (err) {
-                        error.FileNotFound => try cache.put(known.file, .missing),
+                        error.FileNotFound => try cache.put(known.file, null),
                         else => {
                             try problems.append(try std.fmt.allocPrint(allocator, "{s}: cannot read {s}: {s}", .{ page.path, known.file, @errorName(err) }));
-                            try cache.put(known.file, .unreadable);
+                            try cache.put(known.file, null);
                         },
                     }
                 }
@@ -420,8 +384,8 @@ fn run(init: std.process.Init) !void {
     }
 
     var problems = std.array_list.Managed([]const u8).init(allocator);
-    // Module sources are read once and reused across pages.
-    var module_cache = std.StringHashMap(ModuleSource).init(allocator);
+    // Cache null for missing and unreadable files so later spans skip them.
+    var module_cache = std.StringHashMap(?[]const u8).init(allocator);
 
     // The kind each folder declares, from its TEMPLATE.md.
     var declared = std.StringHashMap([]const u8).init(allocator);
@@ -469,8 +433,7 @@ fn run(init: std.process.Init) !void {
             }
         }
 
-        var ctx = Context{ .allocator = allocator, .io = io, .root = root, .problems = &problems, .from = page.path };
-        try eachLink(page.text, &ctx, checkLink);
+        try checkLinks(allocator, io, root, page, &problems);
         try checkSourceSpans(allocator, page, repoRoot(root), io, &problems);
         try checkSymbolSpans(allocator, page, repoRoot(root), io, &module_cache, &problems);
     }
@@ -493,25 +456,11 @@ fn run(init: std.process.Init) !void {
                 if (std.mem.eql(u8, other.path, candidate)) source = other.text;
             }
             if (source) |text| {
-                const Searcher = struct {
-                    from: []const u8,
-                    target: []const u8,
-                    allocator: std.mem.Allocator,
-                    hit: bool = false,
-
-                    fn visit(self: *@This(), link: []const u8) !void {
-                        const base = dirname(self.from);
-                        const joined = if (base.len == 0)
-                            try self.allocator.dupe(u8, link)
-                        else
-                            try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, link });
-                        const resolved = try normalize(self.allocator, joined);
-                        if (std.mem.eql(u8, resolved, self.target)) self.hit = true;
-                    }
-                };
-                var searcher = Searcher{ .from = candidate, .target = page.path, .allocator = allocator };
-                try eachLink(text, &searcher, Searcher.visit);
-                if (searcher.hit) found = true;
+                var links: LinkTargets = .{ .text = text };
+                while (links.next()) |link| {
+                    const resolved = try resolveLink(allocator, candidate, link);
+                    if (std.mem.eql(u8, resolved, page.path)) found = true;
+                }
             }
         }
         if (!found) {

@@ -7,25 +7,10 @@
 //! New code, MIT: see LICENSE.
 
 const std = @import("std");
+const texture = @import("compressed_texture.zig");
 
-pub const Format = enum {
-    /// BC1 with no alpha; Vulkan BC1_RGB.
-    bc1,
-    /// BC1 with punch-through alpha; Vulkan BC1_RGBA. DDS uses the same DXGI
-    /// value as bc1.
-    bc1_rgba,
-    bc3,
-    bc4,
-    bc5,
-    bc7,
-};
-
-pub const Level = struct {
-    width: usize,
-    height: usize,
-    /// `ceil(width/4) * ceil(height/4) * blockBytes(format)` bytes.
-    blocks: []const u8,
-};
+pub const Format = texture.Format;
+pub const Level = texture.Level;
 
 pub const Header = struct {
     width: usize,
@@ -48,10 +33,7 @@ pub fn dxgiFormat(format: Format, srgb: bool) u32 {
 }
 
 pub fn blockBytes(format: Format) usize {
-    return switch (format) {
-        .bc1, .bc1_rgba, .bc4 => 8,
-        .bc3, .bc5, .bc7 => 16,
-    };
+    return texture.blockBytes(format);
 }
 
 /// The byte size of one level: its block count times the block size.
@@ -62,14 +44,13 @@ pub fn blockBytes(format: Format) usize {
 /// `linearSizeFits` reports whether the result is representable in the DDS
 /// header.
 pub fn levelSize(format: Format, width: usize, height: usize) usize {
-    std.debug.assert(width <= max_dimension and height <= max_dimension);
-    return ((width + 3) / 4) * ((height + 3) / 4) * blockBytes(format);
+    return texture.levelSize(format, width, height);
 }
 
 /// The largest width or height `validateChain` accepts, in texels. A square
 /// BC7 image at this bound is 2^48 bytes, so the limit is on each axis rather
 /// than on a size anyone encodes.
-pub const max_dimension: usize = 1 << 24;
+pub const max_dimension: usize = texture.max_dimension;
 
 /// Whether a level's payload fits `dwPitchOrLinearSize`, which is a u32. The
 /// DDS header cannot describe a larger level, so the writer must refuse it
@@ -85,22 +66,7 @@ pub fn linearSizeFits(format: Format, width: usize, height: usize) bool {
 /// level after the first is half the previous size (rounded down, never below
 /// 1). A chain may stop before 1x1.
 pub fn validateChain(format: Format, levels: []const Level) !void {
-    if (levels.len == 0) return error.NoLevels;
-    var prev_w: usize = 0;
-    var prev_h: usize = 0;
-    for (levels, 0..) |level, i| {
-        if (level.width == 0 or level.height == 0) return error.BadDimensions;
-        if (level.width > max_dimension or level.height > max_dimension) return error.BadDimensions;
-        if (level.blocks.len != levelSize(format, level.width, level.height)) return error.LengthMismatch;
-        if (i != 0) {
-            if (prev_w == 1 and prev_h == 1) return error.BadMipChain;
-            const want_w = @max(@as(usize, 1), prev_w / 2);
-            const want_h = @max(@as(usize, 1), prev_h / 2);
-            if (level.width != want_w or level.height != want_h) return error.BadMipChain;
-        }
-        prev_w = level.width;
-        prev_h = level.height;
-    }
+    return texture.validateChain(format, levels);
 }
 
 /// Write a complete DDS file: the 148-byte DX10 header, then each level.
@@ -170,11 +136,12 @@ pub fn parseHeader(bytes: []const u8) !Header {
     const dxgi_format = std.mem.readInt(u32, bytes[128..132], .little);
     const dimension = std.mem.readInt(u32, bytes[132..136], .little);
     const misc_flag = std.mem.readInt(u32, bytes[136..140], .little);
+    const caps2 = std.mem.readInt(u32, bytes[112..116], .little);
     const array_size = std.mem.readInt(u32, bytes[140..144], .little);
     const linear_size = std.mem.readInt(u32, bytes[20..24], .little);
 
     if (width == 0 or height == 0 or width > max_dimension or height > max_dimension) return error.BadDimensions;
-    if (mip_count == 0 or mip_count > max_levels) return error.BadMipCount;
+    if (mip_count == 0 or mip_count > texture.max_levels) return error.BadMipCount;
     // A file cannot claim more levels than its base dimensions can halve to.
     if (mip_count > levelsFromDimensions(width, height)) return error.BadMipCount;
     const format = fromDxgiFormat(dxgi_format) orelse return error.Unsupported;
@@ -182,9 +149,9 @@ pub fn parseHeader(bytes: []const u8) !Header {
     if (dimension != 3) return error.Unsupported; // TEXTURE2D
     if (array_size != 1) return error.Unsupported;
     if (depth != 0) return error.Unsupported; // not a volume texture
-    // D3D10_RESOURCE_MISC_TEXTURECUBE: one face can be a cube face, but the
-    // header claims a single 2D surface, and a cube map's levels are six.
-    if (misc_flag & 0x4 != 0) return error.Unsupported;
+    // Reject D3D10_RESOURCE_MISC_TEXTURECUBE as well as the DDSCAPS2_CUBEMAP
+    // and individual face bits in the legacy header.
+    if (misc_flag & 0x4 != 0 or caps2 & 0xfe00 != 0) return error.Unsupported;
     // dwPitchOrLinearSize is the first level's payload for a block-compressed
     // texture, which is what every format here is.
     if (linear_size != levelSize(format, width, height)) return error.BadHeader;
@@ -198,16 +165,10 @@ pub fn parseHeader(bytes: []const u8) !Header {
     };
 }
 
-/// The most levels a chain from a dimension of 2^24 can have.
-const max_levels = 25;
-
 /// The levels a full chain from these dimensions has: the larger axis halved
 /// down to 1.
 pub fn levelsFromDimensions(width: usize, height: usize) usize {
-    var largest = @max(width, height);
-    var count: usize = 1;
-    while (largest > 1) : (count += 1) largest /= 2;
-    return count;
+    return texture.levelsFromDimensions(width, height);
 }
 
 /// The block format a DXGI identifier names. BC1_RGBA shares BC1's identifiers,
@@ -285,6 +246,13 @@ test "the header parser rejects fields a reader would trust" {
     try std.testing.expectError(error.Unsupported, parseHeader(&bytes));
     @memcpy(&bytes, good[0..data_offset]);
 
+    // The legacy caps still declare cube maps and faces in a DX10 header.
+    for ([_]u32{ 0x200, 0x400 }) |caps2| {
+        std.mem.writeInt(u32, bytes[112..116], caps2, .little);
+        try std.testing.expectError(error.Unsupported, parseHeader(&bytes));
+    }
+    @memcpy(&bytes, good[0..data_offset]);
+
     // dwPitchOrLinearSize is the first level's byte count: 4x4 blocks of 16.
     @memcpy(bytes[20..24], &[_]u8{ 65, 0, 0, 0 });
     try std.testing.expectError(error.BadHeader, parseHeader(&bytes));
@@ -337,26 +305,37 @@ test "invalid mip chains are rejected before writing" {
         .{ .width = 8, .height = 8, .blocks = &block },
         .{ .width = 8, .height = 8, .blocks = &block },
     };
-    try std.testing.expectError(error.BadMipChain, validateChain(.bc7, &same_size));
-
     var small: [16]u8 = @splat(0);
     const skipped = [_]Level{
         .{ .width = 8, .height = 8, .blocks = &block },
         .{ .width = 2, .height = 2, .blocks = &small },
     };
-    try std.testing.expectError(error.BadMipChain, validateChain(.bc7, &skipped));
-
     const zero = [_]Level{.{ .width = 0, .height = 4, .blocks = &block }};
-    try std.testing.expectError(error.BadDimensions, validateChain(.bc7, &zero));
-
     const short = [_]Level{.{ .width = 8, .height = 8, .blocks = block[0..32] }};
-    try std.testing.expectError(error.LengthMismatch, validateChain(.bc7, &short));
-
+    const short_tail = [_]Level{
+        .{ .width = 8, .height = 8, .blocks = &block },
+        .{ .width = 4, .height = 4, .blocks = small[0 .. small.len - 1] },
+    };
     const extra_after_one = [_]Level{
         .{ .width = 1, .height = 1, .blocks = &small },
         .{ .width = 1, .height = 1, .blocks = &small },
     };
-    try std.testing.expectError(error.BadMipChain, validateChain(.bc7, &extra_after_one));
+    const invalid = [_]struct { levels: []const Level, want: anyerror }{
+        .{ .levels = &same_size, .want = error.BadMipChain },
+        .{ .levels = &skipped, .want = error.BadMipChain },
+        .{ .levels = &zero, .want = error.BadDimensions },
+        .{ .levels = &short, .want = error.LengthMismatch },
+        .{ .levels = &short_tail, .want = error.LengthMismatch },
+        .{ .levels = &extra_after_one, .want = error.BadMipChain },
+    };
+
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    for (invalid) |case| {
+        const first = case.levels[0];
+        try std.testing.expectError(case.want, write(&out.writer, .bc7, first.width, first.height, false, case.levels));
+        try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    }
 
     const good = [_]Level{
         .{ .width = 8, .height = 8, .blocks = &block },
@@ -375,7 +354,9 @@ test "the writer rejects a chain it cannot describe" {
 
     // The declared size must be the chain's own first level.
     try std.testing.expectError(error.LengthMismatch, write(&out.writer, .bc7, 4, 4, false, &levels));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
     try std.testing.expectError(error.NoLevels, write(&out.writer, .bc7, 8, 8, false, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
 }
 
 test "the DDS linear size must fit its 32-bit header field" {

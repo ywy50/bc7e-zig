@@ -16,6 +16,11 @@ The report is `src/report.zig`, new code under the MIT licence. `FILE` may be
 line go to stderr. `--csv -` in the same run also writes its row to stdout,
 before the report. Anything else is a file the tool creates, refuses to alias
 with its other inputs and outputs, and truncates only if it is a regular file.
+For regular files, the report, sweep CSV, and unpacked PNG hold an exclusive
+file lock from truncation through the write and any short-write rollback.
+With the lock held, concurrent runs that open the same file write one
+complete output at a time.
+The tool warns and proceeds if the filesystem reports `FileLocksUnsupported`.
 
 ## What it holds
 
@@ -61,21 +66,25 @@ bc7enc report
   largest absolute difference, the root mean squared error, and
   `10*log10(255^2 / mse)`, where a zero MSE prints `inf`. `rgb` pools the three
   colour channels' squared error into one MSE, and `rgba` pools all four, which
-  is how the original's RGB and RGBA lines differ. The alpha channel of an
-  opaque picture therefore reads `inf`.
-- **A channel the format does not carry prints `-`**, and so does a pooled row
-  that would include one: BC4 carries red and BC5 red and green, so their `g`,
-  `b`, `a`, `rgb` and `rgba` rows measure nothing and are not shown as numbers.
-  The original prints those rows computed against decoded zeros, which is
-  visible as a single-digit PSNR on a fine encode; `psnr` refuses the same
-  comparison (`--format bc4 --channel g` is an error) and the report follows
-  it, because a number that measures nothing is worse than a dash.
+  is how the original's RGB and RGBA lines differ. When measured, an exact
+  alpha channel reads `inf`.
+- **A channel the format does not carry prints `-`**, as does any pooled row
+  that includes a missing channel. BC1 RGB shows dashes for `a` and `rgba`.
+  BC1 with punch-through alpha reports all four channels. BC4 reports `r`
+  and BC5 reports `r` and `g`. Both show dashes for `b`, `a`, `rgb` and
+  `rgba`. BC4 also shows a dash for `g`. These labels name the decoded
+  channels. The report compares them with the source channels selected by
+  `--bc4-channel` or `--bc5-channels`, in order. The original compares
+  missing BC4 and BC5 channels against decoded zeros, which can produce
+  single-digit PSNR even on a fine encode.
+  The `psnr` tool rejects comparisons for missing BC4 and BC5 channels,
+  including `--format bc4 --channel g`.
 - **`psnr per bit`** is the original's derived figure, `psnr / bits_per_texel *
   10000`, quoted for the pooled RGB and RGBA figures against the rate above. It
   is quality against rate rather than either alone, which is why a picture that
   compresses very well reports a large number. A format with a channel subset
-  gets one figure instead, labelled with the channels it covers — `r` for BC4
-  and `rg` for BC5 — pooled over those channels alone.
+  gets one pooled figure labelled with the channels it covers. The labels are
+  `rgb` for BC1 RGB, `r` for BC4 and `rg` for BC5.
 - **The histogram** is BC7 only, and counts the mode of every block by the
   lowest set bit of its first byte. Other formats omit the line, because they
   have no mode field.
@@ -96,7 +105,7 @@ part of the command-line contract ([`cli.md`](cli.md)):
 | Key | Fields after the key |
 |---|---|
 | `bc7enc report` | none; always the first line |
-| `input` | the input path, to the end of the line. A CR or LF in the path is written as U+FFFD, so the field stays on this line; every other byte is copied as given |
+| `input` | the input path, to the end of the line. ASCII control bytes are written as U+FFFD |
 | `picture` | `WIDTHxHEIGHT` |
 | `format` | the format name and a comma, the level count and `level(s),`, the worker count and `thread(s)` |
 | `payload` | the deflate size, `bytes`, then `(RATE bits per texel)` |
@@ -129,26 +138,31 @@ file of PNG paths, one per line with leading and trailing spaces, tabs and
 carriage returns trimmed and blank lines skipped, so a CRLF listing reads the
 same as an LF one. A leading UTF-8 or UTF-16 BOM is the file's encoding, not
 part of the first path; anything else is taken as path bytes, with no Unicode
-normalization. It encodes each picture once at each of the fifteen
-lambdas the original sweeps — 0.01, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0,
-1.5, 2.0, 3.0, 4.0, 5.0, 6.0. It writes the original's `graph5.csv` shape:
+normalization. It base-encodes each picture once and runs RDO on a fresh copy
+of those blocks for each of the fifteen lambdas the original sweeps — 0.01,
+0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0.
+All sweep lambdas are positive, so BC7 uses the linear metric throughout,
+as a single encode does at each of those lambdas. It writes the original's
+`graph5.csv` shape:
 
 ```
 lambda, avg_rate, avg_psnr,one.png Rate, one.png PSNR,...
 0.010000,16.533333,18.950722,16.400000,20.057709,...
 ```
 
-A picture name with a comma, a quote, or a line break is quoted, and a quote
-inside the name is doubled, so that name stays one column. A name without
-those characters is written as above.
+A picture name with a comma, quote, or line break is quoted. Quotes inside
+the name are doubled, and ASCII control bytes are written as `\xNN` escapes.
+Both column headers for a basename that starts with `=`, `+`, `-`, or `@`
+get a leading backslash so spreadsheets treat them as text. The same rule
+covers fullwidth forms and names with spaces before the marker.
 
 `avg_rate` and `avg_psnr` are the means across the listing; each picture then
-has its own rate and PSNR. The rate is the deflate bits per texel of the
-payload and the PSNR is the pooled RGB figure — the channels the format carries
-when it has fewer than three, so a BC4 sweep row measures red — both computed
-as the report computes them, so a sweep is comparable with this tool's reports and with
-another sweep — not with the original's miniz rate. The CSV goes to
-`--report FILE`, or to stdout when that is absent or `-`.
+has its own rate and PSNR. The rate is the deflate bits per padded texel of
+the payload, as in the report. The PSNR pools RGB or the channels the format
+carries if it has fewer than three, using the report's source-channel
+selection. A sweep is comparable with this tool's reports and with another
+sweep. The original uses miniz for its rate. The CSV goes to `--report FILE`,
+or to stdout when that is absent or `-`.
 
 A sweep writes no container and takes no positional input: `--sweep` with an
 input is `SweepTakesNoInput`, with `--unpack` or `-o` is
@@ -162,20 +176,24 @@ do to a single run.
 
 ## The per-run row
 
-`--csv FILE` is the original's `-vFILE`: it appends one line per successful run,
-`lambda,rate,psnr`, six decimals, with the same rate and the same pooled figure
+`--csv FILE` is the original's `-vFILE`: it appends one `lambda,rate,psnr`
+line with six decimals, using the same rate and pooled figure
 the sweep quotes — the colour channels when the format carries them, its own
-channels otherwise. `FILE` may be `-` for stdout, as it may for `--report` and
-`--sweep`, and that row is the whole of stdout unless `--report -` follows it
-with the report. Anything else is a file, appended to positionally. The read of the
-file's size and the write of the row are one critical section under an
-exclusive lock, because two batch runs that both observed size N would both
-write at N and one row would be lost; a filesystem that reports
-`FileLocksUnsupported` still gets the row, with a warning that concurrent runs
-sharing it may lose one. A run adds a row rather than rewriting the file, and
-rows from many runs accumulate into one log. A path that names the input or the
-container is refused (`CsvIsInput`, `CsvIsOutput`); appending to the report file
-is allowed and will interleave two formats, so give the log its own name.
+channels otherwise. `--csv -` sends the row to stdout, where it is the whole
+output unless `--report -` follows it with the report. The
+[CLI contract](cli.md#calling-it) defines the order when a report also goes
+to stdout. For a file, the tool reads the size and appends the row at that
+offset under an exclusive lock. Concurrent runs that both observed size N
+would otherwise write at N and lose one row.
+A filesystem that reports `FileLocksUnsupported` still gets the row, with a
+warning that concurrent runs sharing it may lose one. Rows from many runs
+accumulate into one log. The row is written after the container and any
+unpacked PNG, and before the report. It remains in the log if the report write
+fails. A CSV path that aliases the input, alpha mask, container or unpacked PNG
+is refused. The input and container
+collisions are reported as `CsvIsInput` and `CsvIsOutput`, respectively.
+When `--csv` and `--report` name the same file, the run exits 2 with
+`ReportIsCsv`.
 
 On a 5x4 BC1-or-BC7 picture the original's row and this tool's agree on the
 lambda and the PSNR and differ only in the rate, by the ratio of miniz's deflate
@@ -189,21 +207,24 @@ to this port's: `1.000000,9.250000,21.576538` against
   truncation, its filesystem identity compared against every file the run has
   opened (input, alpha mask, and the earlier outputs), and refused by name:
   `ReportIsAlpha`, `CsvIsUnpack`, `ReportIsCsv`, `SweepIsListing`,
-  `SweepIsImage`, `SweepIsMask`. Path spelling, symbolic links, hard links and
-  aliased parent directories are all covered, because the comparison is on the
-  handles. All of the measurement writers are opened and checked *before*
-  anything is written, so a refused run leaves every existing file byte-identical
-  and writes no content; it may leave an empty file where a named output did
-  not exist.
+  `SweepIsImage`, `SweepIsMask`. The open handles identify symbolic links,
+  hard links and aliased parent directories when the filesystem provides
+  usable inodes. For an inode of 0, see the resolved-path fallback in the
+  [library contract](library.md#support-modules). The tool checks all output
+  files before writing to any of them. An alias refusal preserves existing
+  file contents and may leave an empty file at a new output path.
 - The sweep takes the same care: its listing and every picture and mask it reads
   are compared against the CSV it writes, which is created without truncation
   and emptied only after the check passes.
+- Where locks are supported, regular unpack, report and sweep files are locked
+  from truncation through writing and any short-write cleanup. Concurrent runs
+  opening the same file, including through different links, write one complete
+  replacement at a time. `FileLocksUnsupported` produces a warning and the
+  write proceeds unlocked. Other lock failures leave the previous contents
+  intact and exit 5.
 - The report is written after the container (and the unpacked PNG, if asked
   for), so a report that fails to write never leaves a container that was not
   written; the run exits 5 naming the report path.
-- A sweep writes no container and takes no positional input: `--sweep` with an
-  input is `SweepTakesNoInput`, and with `--unpack` is
-  `SweepWritesNoContainer`.
 - `zig build test` covers the arithmetic against worked values — a known error
   and its PSNR, identical images measuring `inf`, the pooled RGB figure — the
   histogram's counts, and the deflate figure being smaller than its input.

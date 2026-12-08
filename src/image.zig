@@ -37,6 +37,8 @@ pub const Image = struct {
     }
 
     pub fn at(self: Image, x: usize, y: usize) Rgba8 {
+        std.debug.assert(x < self.width);
+        std.debug.assert(y < self.height);
         return self.pixels[y * self.width + x];
     }
 };
@@ -85,6 +87,7 @@ pub fn blockTexels(allocator: std.mem.Allocator, img: Image) ![]Rgba8 {
     const blocks_y = (std.math.add(usize, img.height, 3) catch return error.LengthMismatch) / 4;
     const block_count = std.math.mul(usize, blocks_x, blocks_y) catch return error.LengthMismatch;
     const texels = try allocator.alloc(Rgba8, std.math.mul(usize, block_count, 16) catch return error.LengthMismatch);
+    if (block_count == 0) return texels;
     for (0..blocks_y) |by| {
         for (0..blocks_x) |bx| {
             const at = (by * blocks_x + bx) * 16;
@@ -249,6 +252,7 @@ pub fn applyAlphaFrom(source: Image, mask: Image) error{LengthMismatch}!struct {
     if (mask.pixels.len != try pixelCount(mask.width, mask.height)) return error.LengthMismatch;
     const width = @min(source.width, mask.width);
     const height = @min(source.height, mask.height);
+    if (width == 0) return .{ .width = width, .height = height };
     for (0..height) |y| {
         for (0..width) |x| {
             const at = y * source.width + x;
@@ -263,10 +267,15 @@ pub const MipChain = struct {
     levels: []Image,
 
     pub fn deinit(self: MipChain) void {
-        for (self.levels[1..]) |level| self.allocator.free(level.pixels);
+        freeMipPixels(self.allocator, self.levels[1..]);
         self.allocator.free(self.levels);
     }
 };
+
+fn freeMipPixels(allocator: std.mem.Allocator, levels: []const Image) void {
+    var remaining = std.mem.reverseIterator(levels);
+    while (remaining.next()) |level| allocator.free(level.pixels);
+}
 
 const max_mip_threads = 64;
 
@@ -290,16 +299,16 @@ const MipRows = struct {
     space: ColorSpace,
 
     fn run(job: *const MipRows, y0_row: usize, y1_row: usize) void {
+        // Area resampling: the last bin of an odd dimension gets the
+        // extra source row/column instead of discarding it. The bin
+        // edge is `index * span / bins`; that product does not fit in
+        // `usize` once an axis passes 2^32, which a one-row image can.
         for (y0_row..y1_row) |y| {
+            const y0 = mulDiv(y, job.prev.height, job.nh);
+            const y1 = @max(y0 + 1, mulDiv(y + 1, job.prev.height, job.nh));
             for (0..job.nw) |x| {
-                // Area resampling: the last bin of an odd dimension gets the
-                // extra source row/column instead of discarding it. The bin
-                // edge is `index * span / bins`; that product does not fit in
-                // `usize` once an axis passes 2^32, which a one-row image can.
                 const x0 = mulDiv(x, job.prev.width, job.nw);
                 const x1 = @max(x0 + 1, mulDiv(x + 1, job.prev.width, job.nw));
-                const y0 = mulDiv(y, job.prev.height, job.nh);
-                const y1 = @max(y0 + 1, mulDiv(y + 1, job.prev.height, job.nh));
                 job.pixels[y * job.nw + x] = averageRegion(job.prev, x0, y0, x1, y1, job.space);
             }
         }
@@ -347,7 +356,7 @@ pub fn generateMipsThreaded(
     const cpu_count = std.Thread.getCpuCount() catch 1;
 
     var made: usize = 0;
-    errdefer for (levels[1..][0..made]) |level| allocator.free(level.pixels);
+    errdefer freeMipPixels(allocator, levels[1..][0..made]);
 
     var level: usize = 1;
     while (level < count) : (level += 1) {
@@ -598,6 +607,17 @@ test "alpha comes from the mask's green channel over the top-left overlap" {
     try std.testing.expectError(error.LengthMismatch, applyAlphaFrom(Image.init(1, 1, &one), Image{ .width = 2, .height = 2, .pixels = &one }));
 }
 
+test "zero-width images skip empty rows" {
+    const tall = Image.init(0, std.math.maxInt(usize) - 3, &.{});
+    const covered = try applyAlphaFrom(tall, tall);
+    try std.testing.expectEqual(tall.width, covered.width);
+    try std.testing.expectEqual(tall.height, covered.height);
+
+    const texels = try blockTexels(std.testing.allocator, tall);
+    defer std.testing.allocator.free(texels);
+    try std.testing.expectEqual(@as(usize, 0), texels.len);
+}
+
 test "a mip bin edge on a wide image does not overflow" {
     // 2^33 by 2^30 texels fits in `usize`. Halving the long axis asks for
     // `(2^32) * (2^33)`, which does not, and the last bin must still end on
@@ -663,6 +683,26 @@ test "flipping a vertical gradient reverses its rows" {
     try std.testing.expectError(error.LengthMismatch, flipVertically(&row, 1, 3));
 }
 
+test "mip generation reclaims fixed-buffer storage on success and failure" {
+    var pixels: [8 * 8]Rgba8 = @splat(.{ 0, 0, 0, 255 });
+    const source = Image.init(8, 8, &pixels);
+    const capacity = 4 * @sizeOf(Image) + (16 + 4 + 1) * @sizeOf(Rgba8);
+    var scratch: [capacity]u8 align(@alignOf(Image)) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+
+    for (0..2) |_| {
+        const chain = try generateMips(fixed.allocator(), source, .linear);
+        chain.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
+
+    // The level table and the first two generated levels fit. The 1x1 level
+    // fails, so both completed levels and the table must be reclaimed.
+    var short = std.heap.FixedBufferAllocator.init(scratch[0 .. scratch.len - @sizeOf(Rgba8)]);
+    try std.testing.expectError(error.OutOfMemory, generateMips(short.allocator(), source, .linear));
+    try std.testing.expectEqual(@as(usize, 0), short.end_index);
+}
+
 test "an allocation failure while building mips is returned, not leaked" {
     const Harness = struct {
         fn run(allocator: std.mem.Allocator) !void {
@@ -722,6 +762,19 @@ test "a mip chain is the same at every thread count" {
     for ([_]ColorSpace{ .srgb, .linear }) |space| {
         const one = try generateMips(std.testing.allocator, source, space);
         defer one.deinit();
+        // Reference traversal calculates both bounds for each output texel.
+        for (one.levels[0 .. one.levels.len - 1], one.levels[1..]) |prev, level| {
+            for (0..level.height) |y| {
+                for (0..level.width) |x| {
+                    const x0 = mulDiv(x, prev.width, level.width);
+                    const x1 = @max(x0 + 1, mulDiv(x + 1, prev.width, level.width));
+                    const y0 = mulDiv(y, prev.height, level.height);
+                    const y1 = @max(y0 + 1, mulDiv(y + 1, prev.height, level.height));
+                    const expected = averageRegion(prev, x0, y0, x1, y1, space);
+                    try std.testing.expectEqual(expected, level.at(x, y));
+                }
+            }
+        }
         for ([_]usize{ 0, 2, 5, 1000 }) |threads| {
             // A requested count above one has to split the first level.
             // `0` follows the CPU count and may be a single worker.

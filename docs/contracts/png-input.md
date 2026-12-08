@@ -36,7 +36,8 @@ them; the tests and `tools/compare-png.sh` decide which.
   type: two bytes for grey, six for RGB, one to `PLTE`'s entry count for
   indexed, and none at all for the alpha-bearing types. For grey and RGB the
   key must be inside the bit depth's range.
-- One or more `IDAT` chunks, consecutive.
+- One or more consecutive `IDAT` chunks forming one zlib stream without a
+  preset dictionary.
 - `IEND` last, empty, with no bytes after it.
 
 ## Chunks and names
@@ -118,8 +119,10 @@ stderr when stdout is a report or a CSV row (`--report -` or `--csv -`).
 | `IEND` with a payload | `BadChunk` |
 | Bytes after `IEND` | `TrailingData` |
 | Filter type outside 0..4 | `InvalidFilter` |
-| Inflated data whose length differs from the image's row layout, a zlib stream that will not inflate, or compressed data that continues past the end of the stream (the `IDAT` contents are the datastream and nothing more) | `InvalidData` |
+| A zlib stream that fails to inflate, fails its header check, requests a preset dictionary, or has an incorrect Adler-32 checksum, even when the `IDAT` CRC is valid | `InvalidData` |
+| Inflated data whose length differs from the image's row layout, or compressed data that continues past the end of the zlib stream | `InvalidData` |
 | More pixels than 16384 times the `IDAT` length, which a deflate stream of that size cannot expand to | `InvalidData`, before the RGBA buffer is allocated. 16384 is twice the densest row this reader turns into RGBA. A picture the `IDAT` can hold is allocated, up to 2^30 texels. The test `an unknown compression, a missing image and a bad filter are refused` pins a 2^20 by 2^20 header with a one-byte `IDAT` |
+| The scanline layout needs more than 1032 inflated bytes per `IDAT` byte | `InvalidData`, before the scanline and RGBA buffers are allocated. The test `IDAT too short for a 16-bit RGBA scanline is refused before allocation` covers the effect of sample depth and channel count |
 | A palette index past the populated palette | `BadPalette` |
 | Memory exhausted while inflating or allocating the image, or more than 2^30 texels (4 GiB of RGBA8) | `OutOfMemory`, not `InvalidData`. A legal image can be larger than memory, which is the caller's condition rather than a malformed file's. The ceiling is applied before the buffer is allocated, including when the allocator would overcommit. The test `a picture past 4 GiB of RGBA is refused before allocation` pins a 65536 by 16385 header whose `IDAT` passes the expansion check |
 | Compression or filter method not 0, or an interlace value above 1 | `Unsupported`, `BadHeader` |
@@ -144,12 +147,29 @@ written, the run exits 5 naming the PNG and the container remains.
 
 ## Limits
 
+- A single `IDAT` payload is read from the input buffer. For consecutive
+  chunks, the reader validates the chunks, totals their payload lengths and
+  allocates one buffer for the joined stream. In 21 paired ReleaseFast
+  `raw-png` runs on a 1024×1024 RGBA noise image split into 32 KiB IDATs,
+  median peak RSS fell from 17,972 KiB to 14,460 KiB with RGBA output sent to
+  `/dev/null`, as measured by `/usr/bin/time`. The test
+  `a zlib stream split across IDAT chunks decodes with empty chunks` checks
+  the decoded bytes when even the zlib header spans multiple chunks.
 - Dimensions are bounded at 2^24 per axis, which the reader enforces. A pixel
   count above 16384 times the `IDAT` length is `InvalidData` before
   allocation; that allowance is not a memory cap. A count above 2^30 texels
   is `OutOfMemory` before allocation. That is 4 GiB of RGBA8, a 32768x32768
   texture, and it holds even when the `IDAT` is long enough to pass the
   expansion check.
+- The required scanline bytes, including filter bytes, must also fit within
+  deflate's maximum expansion of 1032 bytes per compressed byte. The reader
+  rejects an impossible layout with `InvalidData` before allocating pixels.
+  The test `a PNG whose scanlines exceed deflate expansion is refused before
+  allocation` covers a 16-bit RGBA header that passes the pixel-count check.
+- The decoder writes RGBA texels as it decodes each scanline. If the stream
+  stops early, the decoder releases the buffer without touching texels in
+  the missing scanlines. The test `a short PNG stream leaves undecoded
+  texels untouched` checks this on a short zlib stream.
 - The reader does not check ancillary payloads against their own specs, and
   does not reject a `PLTE` whose entries no index uses.
 - These rules are tested by the decodable fixtures, the malformed table (one

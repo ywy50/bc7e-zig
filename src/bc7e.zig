@@ -251,6 +251,7 @@ const CellTexels = struct {
     y: F16 = undefined,
     cr: F16 = undefined,
     cb: F16 = undefined,
+    sum_is_exact: bool,
 };
 
 fn fillCellChroma(comptime LP: comptime_int, cell: *CellTexels) void {
@@ -325,8 +326,8 @@ pub fn init() void {
 }
 
 fn initTables() void {
-    // Every block reaches here, so the built case must not touch the lock: 32
-    // workers contending for it spent 89% of an ultrafast run spinning.
+    // Keep the ready check lock-free. A lock taken on every block once cost
+    // 89% of an ultrafast run with 32 workers.
     if (@atomicLoad(bool, &codec_initialized, .acquire)) return;
     while (!init_mutex.tryLock()) std.atomic.spinLoopHint();
     defer init_mutex.unlock();
@@ -1297,7 +1298,7 @@ inline fn evaluateLanes(
         break :blk lanes;
     };
     const live = @select(f32, iota < @as(IP, @splat(@intCast(num_pixels))), lane_err, p(0.0));
-    if (!pParams.perceptual and sumIsExact(pParams.weights, nc)) {
+    if (cell.sum_is_exact) {
         // Every term is a whole number and so is every partial sum, all below
         // 2^24, so each addition is exact and the order cannot matter.
         return @reduce(.Add, live);
@@ -1711,7 +1712,12 @@ fn colorCellCompression(
         }
     }
 
-    var cell: CellTexels = .{ .px = texelLanes(pPixels, num_pixels) };
+    const nc: u32 = if (pParams.has_alpha) 4 else 3;
+    var cell: CellTexels = .{
+        .px = texelLanes(pPixels, num_pixels),
+        // The metric, weights and channel count are fixed for every candidate.
+        .sum_is_exact = !pParams.perceptual and sumIsExact(pParams.weights, nc),
+    };
     // Eight lanes when the cell fits in eight, matching `evaluateLanes`.
     if (pParams.perceptual) {
         if (num_pixels <= 8) fillCellChroma(8, &cell) else fillCellChroma(16, &cell);
@@ -3008,126 +3014,35 @@ fn handleAlphaBlock(
         params7.has_alpha = true;
 
         var selectors_temp: [16]i32 = undefined;
-        const disable_faster_part_selection = false;
 
         var solution_index: u32 = 0;
         while (solution_index < num_solutions) : (solution_index += 1) {
             const trial_partition = solutions[solution_index].index;
-            const pPartition = tables.partition2[trial_partition * 16 ..][0..16];
-
-            var subset_colors: [2][16]ColorQuad = undefined;
-            var subset_total_colors7 = [2]u32{ 0, 0 };
-            var subset_pixel_index7: [2][16]i32 = undefined;
-            var subset_selectors7: [2][16]i32 = undefined;
-            var subset_results7: [2]CompressorResults = undefined;
-
-            for (0..16) |idx| {
-                const p = pPartition[idx];
-                subset_colors[p][subset_total_colors7[p]] = pPixels[idx];
-                subset_pixel_index7[p][subset_total_colors7[p]] = @intCast(idx);
-                subset_total_colors7[p] += 1;
-            }
-
-            var trial_err: u64 = 0;
-            var subset: u32 = 0;
-            while (subset < 2) : (subset += 1) {
-                const pResults = &subset_results7[subset];
-                pResults.best_overall_err = 0;
-                pResults.low_endpoint = ColorQuad.set(0, 0, 0, 0);
-                pResults.high_endpoint = ColorQuad.set(0, 0, 0, 0);
-                pResults.pbits = .{ 0, 0 };
-                pResults.selectors = &subset_selectors7[subset];
-                pResults.selectors_temp = &selectors_temp;
-
-                const err = colorCellCompression(
-                    7,
-                    &params7,
-                    pResults,
-                    pComp_params,
-                    subset_total_colors7[subset],
-                    subset_colors[subset][0..subset_total_colors7[subset]],
-                    (num_solutions <= 2) or disable_faster_part_selection,
-                );
-
-                trial_err += err;
-                if (trial_err > best_err) break;
-            }
+            var split: Split2 = .{};
+            const trial_err = compressTwoSubsets(
+                7,
+                pPixels,
+                trial_partition,
+                &params7,
+                pComp_params,
+                &selectors_temp,
+                num_solutions <= 2,
+                best_err,
+                &split,
+            );
 
             if (trial_err < best_err) {
                 best_err = trial_err;
-                opt_results.mode = 7;
-                opt_results.index_selector = 0;
-                opt_results.rotation = 0;
-                opt_results.partition = trial_partition;
-
-                for (0..2) |s| {
-                    for (0..subset_total_colors7[s]) |i| {
-                        const pixel_index = subset_pixel_index7[s][i];
-                        opt_results.selectors[@intCast(pixel_index)] = subset_selectors7[s][i];
-                    }
-                    opt_results.low[s] = subset_results7[s].low_endpoint;
-                    opt_results.high[s] = subset_results7[s].high_endpoint;
-                    opt_results.pbits[s][0] = subset_results7[s].pbits[0];
-                    opt_results.pbits[s][1] = subset_results7[s].pbits[1];
-                }
+                acceptTwoSubsets(&opt_results, &split, 7, trial_partition, true);
             }
         }
 
-        if (num_solutions > 2 and opt_results.mode == 7 and !disable_faster_part_selection) {
+        if (num_solutions > 2 and opt_results.mode == 7) {
             const trial_partition = opt_results.partition;
-            const pPartition = tables.partition2[trial_partition * 16 ..][0..16];
+            var split: Split2 = .{};
+            const trial_err = compressTwoSubsets(7, pPixels, trial_partition, &params7, pComp_params, &selectors_temp, true, best_err, &split);
 
-            var subset_colors: [2][16]ColorQuad = undefined;
-            var subset_total_colors7 = [2]u32{ 0, 0 };
-            var subset_pixel_index7: [2][16]i32 = undefined;
-            var subset_selectors7: [2][16]i32 = undefined;
-            var subset_results7: [2]CompressorResults = undefined;
-
-            for (0..16) |idx| {
-                const p = pPartition[idx];
-                subset_colors[p][subset_total_colors7[p]] = pPixels[idx];
-                subset_pixel_index7[p][subset_total_colors7[p]] = @intCast(idx);
-                subset_total_colors7[p] += 1;
-            }
-
-            var trial_err: u64 = 0;
-            var subset: u32 = 0;
-            while (subset < 2) : (subset += 1) {
-                const pResults = &subset_results7[subset];
-                pResults.best_overall_err = 0;
-                pResults.low_endpoint = ColorQuad.set(0, 0, 0, 0);
-                pResults.high_endpoint = ColorQuad.set(0, 0, 0, 0);
-                pResults.pbits = .{ 0, 0 };
-                pResults.selectors = &subset_selectors7[subset];
-                pResults.selectors_temp = &selectors_temp;
-
-                const err = colorCellCompression(
-                    7,
-                    &params7,
-                    pResults,
-                    pComp_params,
-                    subset_total_colors7[subset],
-                    subset_colors[subset][0..subset_total_colors7[subset]],
-                    true,
-                );
-
-                trial_err += err;
-                if (trial_err > best_err) break;
-            }
-
-            if (trial_err < best_err) {
-                best_err = trial_err;
-                for (0..2) |s| {
-                    for (0..subset_total_colors7[s]) |i| {
-                        const pixel_index = subset_pixel_index7[s][i];
-                        opt_results.selectors[@intCast(pixel_index)] = subset_selectors7[s][i];
-                    }
-                    opt_results.low[s] = subset_results7[s].low_endpoint;
-                    opt_results.high[s] = subset_results7[s].high_endpoint;
-                    opt_results.pbits[s][0] = subset_results7[s].pbits[0];
-                    opt_results.pbits[s][1] = subset_results7[s].pbits[1];
-                }
-            }
+            if (trial_err < best_err) acceptTwoSubsets(&opt_results, &split, 7, trial_partition, true);
         }
     }
 
@@ -3654,15 +3569,17 @@ fn handleOpaqueBlockMode6(
 }
 
 /// Compress one block of 16 RGBA8 texels into 16 BC7 bytes.
+/// Uses this compilation's code. Batch calls through `compressBlocks` or
+/// `compressBlocksThreaded` use the selected kernel.
 pub fn compressBlock(pixels: *const [16][4]u8, params: *const Params) [16]u8 {
+    initTables();
     var block: [16]u8 = undefined;
     compressBlockInto(&block, pixels, params);
     return block;
 }
 
+// The caller prepares this kernel's endpoint tables before encoding.
 fn compressBlockInto(block: *[16]u8, pixels: *const [16][4]u8, params: *const Params) void {
-    initTables();
-
     var temp_pixels: [16]ColorQuad = undefined;
 
     var lo_r: i32 = 255;
@@ -3768,8 +3685,8 @@ pub const kernel_symbol_prefix = "bc7enc_bc7e_";
 
 const Kernel = *const fn ([*]u8, [*]const [4]u8, usize, *const Params) callconv(.c) void;
 
-/// The level names `build.zig` linked kernels for; empty inside a kernel
-/// object and on targets other than x86-64.
+/// The kernel names linked by `build.zig`. Empty inside a kernel object.
+/// Outside x86-64, the only possible entry is ReleaseSafe's `base`.
 const linked_kernels: []const []const u8 = if (@hasDecl(build_options, "bc7e_kernels")) build_options.bc7e_kernels else &.{};
 
 fn ownKernel(blocks: [*]u8, pixels: [*]const [4]u8, count: usize, params: *const Params) callconv(.c) void {
@@ -3828,10 +3745,9 @@ fn kernel() Kernel {
     return best;
 }
 
-/// Which code the encoder runs on this machine: `build` for the compilation's
-/// own code, `base` for its target without safety checks, or the feature
-/// level of the kernel chosen at run time. The
-/// bytes do not depend on it.
+/// The kernel the batch encoder uses on this machine. `build` is the
+/// compilation's own code, `base` is its target without safety checks, and
+/// `v2` or `v3` names the x86-64 feature level. The kernel preserves the bytes.
 pub fn kernelName() []const u8 {
     const usable = usableKernels();
     return usable.items[usable.len - 1].name;
@@ -4534,6 +4450,161 @@ test "the mode 7 endpoint table keeps upstream's running minimum" {
     }
 }
 
+test "linear selector scores match the scalar distance in every texel lane" {
+    const low = ColorQuad.set(11, 27, 43, 59);
+    const high = ColorQuad.set(75, 91, 107, 123);
+    var candidates: [tables.weights2.len]ColorQuad = undefined;
+    for (&candidates, tables.weights2) |*color, weight| {
+        const w: i32 = @intCast(weight);
+        for (&color.c, low.c, high.c) |*component, lo, hi| {
+            component.* = (lo * (64 - w) + hi * w + 32) >> 6;
+        }
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x53454c);
+    const random = prng.random();
+    inline for (.{ .{ 8, 5 }, .{ 16, 13 }, .{ 16, 16 } }) |shape| {
+        const count: u32 = shape[1];
+        for ([_]bool{ false, true }) |has_alpha| {
+            for ([_][4]u32{ .{ 1, 1, 1, 1 }, .{ 3, 5, 7, 1 } }) |weights| {
+                const params: CompressorParams = .{
+                    .num_selector_weights = candidates.len,
+                    .selector_weights = &tables.weights2,
+                    .weights = weights,
+                    .has_alpha = has_alpha,
+                };
+                for (0..count) |lane| {
+                    // Other live lanes alternate between exact endpoints, so
+                    // the reduction exposes this lane's float score unchanged.
+                    var pixels: [16]ColorQuad = undefined;
+                    var expected: [16]i32 = undefined;
+                    for (pixels[0..count], expected[0..count], 0..) |*pixel, *selector, i| {
+                        pixel.* = if (i % 2 == 0) low else high;
+                        selector.* = if (i % 2 == 0) 0 else candidates.len - 1;
+                    }
+                    pixels[lane] = switch (lane % 5) {
+                        0 => ColorQuad.set(0, 0, 0, 0),
+                        1 => ColorQuad.set(255, 255, 255, 255),
+                        2 => ColorQuad.set(43, 59, 75, 91), // Midpoint tie.
+                        3 => low,
+                        else => ColorQuad.set(random.int(u8), random.int(u8), random.int(u8), random.int(u8)),
+                    };
+
+                    var best: u64 = std.math.maxInt(u64);
+                    for (&candidates, 0..) |*color, index| {
+                        const texel = pixels[lane..][0..1];
+                        const distance = if (has_alpha)
+                            sumColorDistanceRgba(color, texel, false, weights)
+                        else
+                            sumColorDistanceRgb(color, texel, false, weights);
+                        if (distance <= best) {
+                            best = distance;
+                            expected[lane] = @intCast(index);
+                        }
+                    }
+
+                    const cell: CellTexels = .{
+                        .px = texelLanes(pixels[0..count], count),
+                        .sum_is_exact = sumIsExact(weights, if (has_alpha) 4 else 3),
+                    };
+                    var selectors: [16]i32 = undefined;
+                    const score = evaluateLanes(8, shape[0], &low, &high, &params, count, &cell, &selectors);
+                    // These weights keep the score integral and exactly
+                    // representable in f32, so the scalar cast loses no bits.
+                    try std.testing.expectEqual(@as(u32, @bitCast(toF(best))), @as(u32, @bitCast(score)));
+                    try std.testing.expectEqualSlices(i32, expected[0..count], selectors[0..count]);
+                }
+            }
+        }
+    }
+}
+
+test "cell luma and chroma lanes match scalar bits before scoring" {
+    var prng = std.Random.DefaultPrng.init(0x7bc7e2126);
+    const random = prng.random();
+    const edges = [_]ColorQuad{
+        ColorQuad.set(0, 0, 0, 0),
+        ColorQuad.set(255, 255, 255, 255),
+        ColorQuad.set(255, 0, 0, 0),
+        ColorQuad.set(0, 255, 0, 255),
+        ColorQuad.set(0, 0, 255, 0),
+    };
+
+    for (0..64) |trial| {
+        const count: u32 = @intCast(1 + trial % 16);
+        var pixels: [16]ColorQuad = undefined;
+        for (pixels[0..count], 0..) |*pixel, i| {
+            if (trial < 16) {
+                pixel.* = edges[i % edges.len];
+            } else {
+                for (&pixel.c) |*component| component.* = random.int(u8);
+            }
+        }
+
+        var cell: CellTexels = .{ .px = texelLanes(pixels[0..count], count), .sum_is_exact = false };
+        if (count <= 8) fillCellChroma(8, &cell) else fillCellChroma(16, &cell);
+        const y_lanes: [16]f32 = cell.y;
+        const cr_lanes: [16]f32 = cell.cr;
+        const cb_lanes: [16]f32 = cell.cb;
+        for (0..16) |i| {
+            const pixel = if (i < count) pixels[i] else ColorQuad.set(0, 0, 0, 0);
+            // Use the scalar transform in sumColorDistanceRgb before it squares
+            // or truncates the differences.
+            const r = toF(pixel.c[0]);
+            const g = toF(pixel.c[1]);
+            const b = toF(pixel.c[2]);
+            const y = r * @as(f32, 0.2126) + g * @as(f32, 0.7152) + b * @as(f32, 0.0722);
+            const expected: [3]f32 = .{ y, r - y, b - y };
+            const actual: [3]f32 = .{ y_lanes[i], cr_lanes[i], cb_lanes[i] };
+            try std.testing.expectEqual(@as([3]u32, @bitCast(expected)), @as([3]u32, @bitCast(actual)));
+        }
+    }
+}
+
+test "least-squares endpoint lanes match the scalar fit bit for bit" {
+    var prng = std.Random.DefaultPrng.init(0x7bc7e);
+    const random = prng.random();
+    for ([_][]const f32{ &tables.weights2x, &tables.weights3x, &tables.weights4x }) |weights| {
+        for (0..64) |trial| {
+            const count: u32 = @intCast(1 + trial % 16);
+            var colors: [16]ColorQuad = undefined;
+            var selectors: [16]i32 = undefined;
+            for (colors[0..count], selectors[0..count]) |*color, *selector| {
+                for (&color.c) |*component| component.* = random.int(u8);
+                // A cell using only selector 0 has a singular fit.
+                selector.* = if (trial < 16) 0 else @intCast(@as(usize, random.int(u8)) % (weights.len / 4));
+            }
+            colors[0] = ColorQuad.set(0, 255, 0, 255);
+
+            var expected_low: [4]f32 = undefined;
+            var expected_high: [4]f32 = undefined;
+            for (0..4) |channel| {
+                // The scalar alpha fit works on any channel placed in alpha.
+                var scalar_colors: [16]ColorQuad = undefined;
+                for (colors[0..count], scalar_colors[0..count]) |color, *scalar| {
+                    scalar.* = color;
+                    scalar.c[3] = color.c[channel];
+                }
+                computeLeastSquaresEndpointsA(count, selectors[0..count], weights, &expected_low[channel], &expected_high[channel], scalar_colors[0..count]);
+            }
+
+            inline for (3..5) |channels| {
+                var low = Vec4.scalar(-1.0);
+                var high = Vec4.scalar(-2.0);
+                computeLeastSquaresEndpoints(channels, count, selectors[0..count], weights, &low, &high, colors[0..count]);
+                for (0..channels) |channel| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(expected_low[channel])), @as(u32, @bitCast(low.c[channel])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(expected_high[channel])), @as(u32, @bitCast(high.c[channel])));
+                }
+                if (channels == 3) {
+                    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, -1.0))), @as(u32, @bitCast(low.c[3])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, -2.0))), @as(u32, @bitCast(high.c[3])));
+                }
+            }
+        }
+    }
+}
+
 test "the alpha error term wraps in 32 bits as upstream's does" {
     try std.testing.expectEqual(@as(u64, 4), alphaErrorTerm(2, 1));
     try std.testing.expectEqual(@as(u64, 65025 * 4), alphaErrorTerm(255, 4));
@@ -4541,6 +4612,52 @@ test "the alpha error term wraps in 32 bits as upstream's does" {
     try std.testing.expectEqual(@as(u64, 0), alphaErrorTerm(2, 0x80000000));
     // 65025 * 70000 = 4_551_750_000, which leaves 2^32 by 256_782_704.
     try std.testing.expectEqual(@as(u64, 65025 * 70000 - (1 << 32)), alphaErrorTerm(255, 70000));
+}
+
+test "least-squares endpoint lanes match the scalar fit at extreme selectors" {
+    var prng = std.Random.DefaultPrng.init(0x42534337);
+    const random = prng.random();
+    for ([_][]const f32{ &tables.weights2x, &tables.weights3x, &tables.weights4x }) |weights| {
+        const selector_count: u32 = @intCast(weights.len / 4);
+        for (0..34) |sample| {
+            const count: u32 = switch (sample) {
+                0 => 1, // A singular fit with a single selector.
+                1 => 2, // A short cell with both extreme selectors and colors.
+                else => 1 + random.uintLessThan(u32, 16),
+            };
+            var colors: [16]ColorQuad = undefined;
+            var selectors: [16]i32 = undefined;
+            for (colors[0..count], selectors[0..count], 0..) |*color, *selector, i| {
+                if (sample < 2) {
+                    color.* = if (i == 0) ColorQuad.set(0, 255, 0, 255) else ColorQuad.set(255, 0, 255, 0);
+                    selector.* = if (i == 0) 0 else @intCast(selector_count - 1);
+                } else {
+                    for (&color.c) |*channel| channel.* = random.int(u8);
+                    selector.* = @intCast(random.uintLessThan(u32, selector_count));
+                }
+            }
+
+            inline for (.{ 3, 4 }) |channels| {
+                var lo = Vec4.scalar(-1);
+                var hi = Vec4.scalar(-1);
+                computeLeastSquaresEndpoints(channels, count, selectors[0..count], weights, &lo, &hi, colors[0..count]);
+
+                // The scalar fit reads alpha. Feed it one channel at a time
+                // and compare before quantization, including the sign of zero.
+                var scalar_colors: [16]ColorQuad = undefined;
+                for (0..channels) |c| {
+                    for (scalar_colors[0..count], colors[0..count]) |*scalar, color| {
+                        scalar.* = ColorQuad.set(0, 0, 0, color.c[c]);
+                    }
+                    var scalar_lo: f32 = undefined;
+                    var scalar_hi: f32 = undefined;
+                    computeLeastSquaresEndpointsA(count, selectors[0..count], weights, &scalar_lo, &scalar_hi, scalar_colors[0..count]);
+                    try std.testing.expectEqual(@as(u32, @bitCast(scalar_lo)), @as(u32, @bitCast(lo.c[c])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(scalar_hi)), @as(u32, @bitCast(hi.c[c])));
+                }
+            }
+        }
+    }
 }
 
 test "alpha lanes match a scalar search on ties, edges and a short value list" {

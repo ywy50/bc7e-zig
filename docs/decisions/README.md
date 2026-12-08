@@ -13,7 +13,7 @@ the record does not restate the plan.
 
 | Record | Status | Question |
 |---|---|---|
-| [`0001-packaging-confidence.md`](0001-packaging-confidence.md) | Decided | Tarballs only, or distro packages too |
+| [`0001-packaging-confidence.md`](0001-packaging-confidence.md) | Decided | Release archives or distro packages |
 | [`0002-scalar-port-first.md`](0002-scalar-port-first.md) | Decided | Port ISPC lanes first, or one block per call |
 | [`0003-exactness-target.md`](0003-exactness-target.md) | Decided | Which lane count is the byte-exactness target |
 | [`0004-tool-inputs-containers.md`](0004-tool-inputs-containers.md) | Decided | Tool inputs, containers and mip policy |
